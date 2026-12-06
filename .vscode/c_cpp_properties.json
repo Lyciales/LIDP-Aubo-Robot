@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "name": "Win32-MSYS2-UCRT64",
+            "includePath": [
+                "${workspaceFolder}/src",
+                "${workspaceFolder}/sdk/include"
+            ],
+            "defines": [
+                "_WIN32"
+            ],
+            "compilerPath": "C:/msys64/ucrt64/bin/g++.exe",
+            "cStandard": "c17",
+            "cppStandard": "c++17",
+            "intelliSenseMode": "windows-gcc-x64",
+            "compilerArgs": [
+                "-std=c++17",
+                "-Wall",
+                "-Wextra"
+            ]
+        }
+    ],
+    "version": 4
+}

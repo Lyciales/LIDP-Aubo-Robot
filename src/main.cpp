@@ -11,7 +11,6 @@
 
 #include "aubo_ik.hpp"
 #include "joint_controller.hpp"
-#include "rsdef.h"
 #include "safety_guard.hpp"
 #include "tcp2can_streamer.hpp"
 #include "trajectory_gen.hpp"
@@ -171,30 +170,28 @@ int runOfflineVerification(AuboJointController& ctrl, double floor_z, double jer
               << " (avg solve time=" << std::fixed << std::setprecision(2)
               << (total_ik_us / kNumPoses) << " us)\n\n";
 
-    std::cout << "=== [2/4] Side-by-side Check vs SDK rs_inverse_kin_closed_form ===\n";
+    std::cout << "=== [2/4] Side-by-side Check vs SDK closed-form IK ===\n";
     const aubo_local::JointArray q_sample = {0.3, -0.4, 0.8, 0.2, -0.5, 0.7};
     const aubo_local::Pose p_sample = aubo_local::forwardKinematics(q_sample, spec.dh);
     const std::vector<aubo_local::JointArray> local_sols =
         aubo_local::inverseKinematicsAll(p_sample, spec.dh);
 
-    Pos sdk_pos{p_sample.pos.x, p_sample.pos.y, p_sample.pos.z};
-    Ori sdk_ori{p_sample.ori.w, p_sample.ori.x, p_sample.ori.y, p_sample.ori.z};
-    ik_solutions sdk_sols;
-    std::memset(&sdk_sols, 0, sizeof(sdk_sols));
-    const int ret_cf = rs_inverse_kin_closed_form(ctrl.handle(), &sdk_pos, &sdk_ori, &sdk_sols);
+    std::vector<aubo_local::JointArray> sdk_sols;
+    int ret_cf = 0;
+    const bool sdk_ik_ok = ctrl.sdkInverseKinClosedForm(p_sample, sdk_sols, &ret_cf);
 
     std::cout << "  Local IK branches: " << local_sols.size()
-              << " | SDK rs_inverse_kin_closed_form ret=" << ret_cf
-              << ", branches=" << sdk_sols.solution_count << "\n";
-    bool cf_ok = (ret_cf == RS_SUCC && sdk_sols.solution_count > 0);
-    for (int s = 0; s < sdk_sols.solution_count; ++s) {
+              << " | SDK closed-form IK ret=" << ret_cf
+              << ", branches=" << sdk_sols.size() << "\n";
+    bool cf_ok = (sdk_ik_ok && !sdk_sols.empty());
+    for (size_t s = 0; s < sdk_sols.size(); ++s) {
         double min_branch_diff = 1e9;
         for (const aubo_local::JointArray& lq : local_sols) {
             double d = 0.0;
             for (int j = 0; j < 6; ++j) {
                 d = std::max(
                     d,
-                    std::fabs(aubo_local::wrapAngle(lq[j] - sdk_sols.waypoint[s].jointpos[j])));
+                    std::fabs(aubo_local::wrapAngle(lq[j] - sdk_sols[s][j])));
             }
             min_branch_diff = std::min(min_branch_diff, d);
         }
@@ -387,6 +384,8 @@ int runLiveController(
     AuboJointController& ctrl,
     const std::string& ip,
     int port,
+    const std::string& username,
+    const std::string& password,
     bool real_robot,
     bool execute_move,
     bool use_tcp2can,
@@ -402,7 +401,7 @@ int runLiveController(
               << ", transport=" << (use_tcp2can ? "TCP2CANBUS-200Hz" : "MOVE_JOINT")
               << ", action=" << (execute_move ? "MOVE" : "DRY-RUN") << ") ===\n";
 
-    if (!ctrl.connect(ip, port)) {
+    if (!ctrl.connect(ip, port, username, password)) {
         return 1;
     }
     std::cout << "Connected: " << (ctrl.isConnected() ? "true" : "false") << "\n";
@@ -551,6 +550,8 @@ int main(int argc, char* argv[]) {
     aubo_local::RobotModel model = aubo_local::RobotModel::AUBO_I10;
     std::string ip;
     int port = 8899;
+    std::string username = "aubo";
+    std::string password = "123456";
     bool real_robot = false;
     bool execute_move = false;
     bool use_tcp2can = false;
@@ -573,6 +574,10 @@ int main(int argc, char* argv[]) {
             ip = argv[++i];
         } else if (arg == "--port" && i + 1 < argc) {
             port = std::atoi(argv[++i]);
+        } else if (arg == "--user" && i + 1 < argc) {
+            username = argv[++i];
+        } else if (arg == "--pass" && i + 1 < argc) {
+            password = argv[++i];
         } else if (arg == "--real") {
             real_robot = true;
         } else if (arg == "--move") {
@@ -592,10 +597,11 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--payload" && i + 1 < argc) {
             payload_kg = std::atof(argv[++i]);
         } else if (arg == "--help" || arg == "-h") {
+            const char* prog = (argc > 0 && argv[0] != nullptr) ? argv[0] : "aubo_demo";
             std::cout << "Usage:\n"
-                      << "  aubo_demo.exe [--model i10|i10s|i5] [--floor-z 0.05] [--jerk 2.0]\n"
+                      << "  " << prog << " [--model i10|i10s|i5] [--floor-z 0.05] [--jerk 2.0]\n"
                       << "      Run offline FK/IK, safety guard, and 200Hz S-curve verification\n"
-                      << "  aubo_demo.exe --ip <IP> [--port 8899] [--model i10|i10s|i5]\n"
+                      << "  " << prog << " --ip <IP> [--port 8899] [--user aubo] [--pass 123456] [--model i10|i10s|i5]\n"
                       << "                [--tcp2can] [--test-reduced] [--real] [--move]\n"
                       << "                [--vel 0.5] [--acc 0.5] [--jerk 2.0] [--floor-z 0.05] [--payload 0.0]\n";
             return 0;
@@ -617,8 +623,8 @@ int main(int argc, char* argv[]) {
         ip.empty()
             ? runOfflineVerification(ctrl, floor_z, jerk)
             : runLiveController(
-                  ctrl, ip, port, real_robot, execute_move, use_tcp2can, test_reduced,
-                  vel, acc, jerk, floor_z, payload_kg);
+                  ctrl, ip, port, username, password, real_robot, execute_move, use_tcp2can,
+                  test_reduced, vel, acc, jerk, floor_z, payload_kg);
 
     ctrl.uninitialize();
     return exit_code;

@@ -7,8 +7,6 @@
 #include <limits>
 #include <thread>
 
-#include "rsdef.h"
-
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -45,74 +43,73 @@ private:
 
 class EventCallbackGuard {
 public:
-    EventCallbackGuard(RSHD rshd, RobotEventCallback cb, void* arg, bool enable)
-        : rshd_(rshd), enabled_(enable) {
+    EventCallbackGuard(AuboJointController& ctrl, RobotEventCallback cb, void* arg, bool enable)
+        : ctrl_(ctrl), enabled_(enable) {
         if (enabled_) {
-            if (rs_setcallback_robot_event(rshd_, cb, arg) != RS_SUCC) {
-                std::cerr << "[Tcp2Can] Warning: rs_setcallback_robot_event failed\n";
+            if (!ctrl_.setRobotEventCallback(cb, arg)) {
+                std::cerr << "[Tcp2Can] Warning: setRobotEventCallback failed\n";
                 enabled_ = false;
             }
         }
     }
     ~EventCallbackGuard() {
         if (enabled_) {
-            rs_setcallback_robot_event(rshd_, nullptr, nullptr);
+            ctrl_.setRobotEventCallback(nullptr, nullptr);
         }
     }
 
 private:
-    RSHD rshd_;
+    AuboJointController& ctrl_;
     bool enabled_;
 };
 
 class ReducedModeGuard {
 public:
-    ReducedModeGuard(RSHD rshd, bool enable) : rshd_(rshd), entered_(false) {
+    ReducedModeGuard(AuboJointController& ctrl, bool enable) : ctrl_(ctrl), entered_(false) {
         if (enable) {
             aubo_robot_namespace::RobotSafetyConfig cfg;
-            std::memset(&cfg, 0, sizeof(cfg));
-            if (rs_get_robot_safety_config(rshd_, &cfg) == RS_SUCC) {
+            if (ctrl_.getRobotSafetyConfig(cfg)) {
                 std::cout << "[Safety] ReducedConfig TCP max=" << cfg.robotReducedConfigTcpSpeed
                           << ", Force=" << cfg.robotReducedConfigTcpForce
                           << ", OpMode=" << static_cast<int>(cfg.robotOperationalModeConfig)
                           << "\n";
             }
-            entered_ = rs_enter_reduce_mode(rshd_);
-            std::cout << "[Safety] rs_enter_reduce_mode() -> "
+            entered_ = ctrl_.enterReduceMode();
+            std::cout << "[Safety] enterReduceMode() -> "
                       << (entered_ ? "true" : "false") << "\n";
         }
     }
     ~ReducedModeGuard() {
         if (entered_) {
-            rs_exit_reduce_mode(rshd_);
+            ctrl_.exitReduceMode();
         }
     }
     bool entered() const { return entered_; }
 
 private:
-    RSHD rshd_;
+    AuboJointController& ctrl_;
     bool entered_;
 };
 
 class Tcp2CanModeGuard {
 public:
-    explicit Tcp2CanModeGuard(RSHD rshd) : rshd_(rshd) {
-        const int ret = rs_enter_tcp2canbus_mode(rshd_);
-        if (ret == RS_SUCC) {
+    explicit Tcp2CanModeGuard(AuboJointController& ctrl) : ctrl_(ctrl) {
+        int ret = 0;
+        if (ctrl_.enterTcp2CanbusMode(&ret)) {
             active_ = true;
         } else {
-            std::cerr << "[Tcp2Can] rs_enter_tcp2canbus_mode failed: " << ret << "\n";
+            std::cerr << "[Tcp2Can] enterTcp2CanbusMode failed: " << ret << "\n";
         }
     }
     ~Tcp2CanModeGuard() {
         if (active_) {
-            rs_leave_tcp2canbus_mode(rshd_);
+            ctrl_.leaveTcp2CanbusMode();
         }
     }
     bool active() const { return active_; }
 
 private:
-    RSHD rshd_;
+    AuboJointController& ctrl_;
     bool active_ = false;
 };
 
@@ -211,18 +208,17 @@ bool Tcp2CanStreamer::streamTrajectory(
         return false;
     }
 
-    const RSHD rshd = ctrl.handle();
     TimerResolutionGuard timer_guard(1);
     EventCallbackGuard cb_guard(
-        rshd, &Tcp2CanStreamer::onRobotEvent, this, cfg.register_event_callback);
-    ReducedModeGuard reduced_guard(rshd, cfg.enter_reduced_mode);
+        ctrl, &Tcp2CanStreamer::onRobotEvent, this, cfg.register_event_callback);
+    ReducedModeGuard reduced_guard(ctrl, cfg.enter_reduced_mode);
     if (cfg.enter_reduced_mode && !reduced_guard.entered()) {
         report.halted_by_safety = true;
-        report.halt_reason = "rs_enter_reduce_mode failed";
+        report.halt_reason = "enterReduceMode failed";
         return false;
     }
 
-    Tcp2CanModeGuard can_guard(rshd);
+    Tcp2CanModeGuard can_guard(ctrl);
     if (!can_guard.active()) {
         report.halt_reason = "Failed to enter tcp2canbus mode";
         return false;
@@ -259,8 +255,7 @@ bool Tcp2CanStreamer::streamTrajectory(
         // Periodic controller safety & diagnosis poll
         if ((static_cast<int>(k) % poll_div) == 0) {
             aubo_robot_namespace::OrpeSafetyStatus safety_status;
-            std::memset(&safety_status, 0, sizeof(safety_status));
-            if (rs_get_robot_safety_status(rshd, &safety_status) == RS_SUCC) {
+            if (ctrl.getRobotSafetyStatus(safety_status)) {
                 const aubo_safety::SafetyCheckResult s_chk =
                     aubo_safety::checkOrpeSafetyStatus(safety_status);
                 if (!s_chk.ok) {
@@ -271,8 +266,7 @@ bool Tcp2CanStreamer::streamTrajectory(
             }
 
             aubo_robot_namespace::RobotDiagnosis diag;
-            std::memset(&diag, 0, sizeof(diag));
-            if (rs_get_diagnosis_info(rshd, &diag) == RS_SUCC) {
+            if (ctrl.getDiagnosisInfo(diag)) {
                 have_buf_sample = true;
                 min_buf = std::min(min_buf, diag.macTargetPosDataSize);
                 max_buf = std::max(max_buf, diag.macTargetPosDataSize);
@@ -285,14 +279,10 @@ bool Tcp2CanStreamer::streamTrajectory(
             }
         }
 
-        double q_buf[ARM_DOF];
-        for (int i = 0; i < ARM_DOF; ++i) {
-            q_buf[i] = traj[k][i];
-        }
-        const int ret = rs_set_waypoint_to_canbus(rshd, q_buf);
-        if (ret != RS_SUCC) {
+        int ret = 0;
+        if (!ctrl.setWaypointToCanbus(traj[k], &ret)) {
             report.halted_by_safety = true;
-            report.halt_reason = "rs_set_waypoint_to_canbus failed: ret=" + std::to_string(ret);
+            report.halt_reason = "setWaypointToCanbus failed: ret=" + std::to_string(ret);
             return false;
         }
         report.points_sent = k + 1;

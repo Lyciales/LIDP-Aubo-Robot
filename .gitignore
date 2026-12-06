@@ -1,0 +1,11 @@
+# Installed AUBO SDK (Linux & Windows)
+sdk/
+
+# Build & deployment outputs
+build/
+dist/
+
+# Compiled object & dependency files
+*.o
+*.d
+*.out

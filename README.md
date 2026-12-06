@@ -1,6 +1,6 @@
-# AUBO-i10 Force SDK v1.6.0 (Windows x64) - C/C++ & PC-side IK Setup
+# AUBO-i10 SDK (Linux x64 & Windows x64) - C/C++ & PC-side IK Setup
 
-Workspace này đã cài đặt thủ công bộ **AUBO Force SDK v1.6.0 (Windows x64)** từ gói `AUBO SDK Package\SDK packages\For Windows OS\auboi5-force-sdk-for-windows-x64-v1.6.0.zip`, cấu hình mặc định cho tay máy **AUBO-i10** (hỗ trợ chuyển đổi `--model i10 | i10s | i5`) với bộ giải động học thuận/nghịch (FK/IK) chạy trực tiếp trên PC và module điều khiển `rs_move_joint`.
+Workspace này hỗ trợ build và triển khai trên cả **Linux x64** (AUBO C++ SDK `libauborobotcontroller.so.2.0.16` từ `AUBO SDK Package/SDK packages/For Linux OS/aubo-sdk-CPP-example.tar.gz`) và **Windows x64** (AUBO Force SDK v1.6.0 từ `AUBO SDK Package\SDK packages\For Windows OS\auboi5-force-sdk-for-windows-x64-v1.6.0.zip`), cấu hình mặc định cho tay máy **AUBO-i10** (hỗ trợ chuyển đổi `--model i10 | i10s | i5`) với bộ giải động học thuận/nghịch (FK/IK) chạy trực tiếp trên PC và module điều khiển `JointMove` / `TCP2CANBUS` 200 Hz.
 
 ## Thông số & Giới hạn AUBO-i10 (Mặc định)
 
@@ -43,12 +43,15 @@ Thay vì phụ thuộc bộ giải IK / lập kế hoạch Cartesian bên trong 
 ├── README/
 │   └── ARCHITECTURE_AND_WORKFLOW.md    # Sơ đồ khối, workflow, lưu đồ thuật toán IK & truyền thông
 ├── sdk/
-│   ├── include/                        # Header AUBO Force SDK v1.6.0
+│   ├── include/                        # Header AUBO Force SDK v1.6.0 (Windows C API)
 │   ├── lib/
 │   │   ├── libserviceinterface.def     # Danh sách hàm export (146 hàm C API)
 │   │   ├── libserviceinterface.dll.a   # Import library cho MinGW g++ (đã sửa tên DLL)
 │   │   └── libserviceinterface.lib     # Import library cho MSVC (Visual Studio)
-│   └── bin/                            # Runtime x64 DLLs (đã bỏ MSVCR100.DLL x86 & msvcrt.dll)
+│   ├── bin/                            # Runtime x64 DLLs cho Windows
+│   └── linux/
+│       ├── include/                    # Header AUBO C++ SDK cho Linux (serviceinterface.h, AuboRobotMetaType.h, ...)
+│       └── lib/x64/                    # libauborobotcontroller.so.2.0.16 (+ symlinks & .a)
 ├── src/
 │   ├── aubo_ik.hpp / aubo_ik.cpp             # Bộ giải FK/IK giải tích chạy trên PC (i10 / i10s / i5)
 │   ├── joint_controller.hpp / .cpp           # Wrapper điều khiển rs_move_joint & kiểm tra giới hạn
@@ -60,6 +63,40 @@ Thay vì phụ thuộc bộ giải IK / lập kế hoạch Cartesian bên trong 
 ```
 
 ## Build & Chạy
+
+### Linux x64 (Khuyến nghị cho triển khai)
+
+`Makefile` tự động nhận diện Linux và liên kết với `sdk/linux/lib/x64/libauborobotcontroller.so` kèm `-Wl,-rpath,'$ORIGIN'`, giúp gói binary tự nạp `.so` cùng thư mục mà không cần cấu hình `LD_LIBRARY_PATH`.
+
+```bash
+# Build (g++ -std=c++17 -O2 -Wall -Wextra) và copy libauborobotcontroller.so.2* vào build/
+make
+
+# Chạy kiểm thử offline mặc định (AUBO-i10) hoặc toàn bộ 3 model (i10, i10s, i5)
+make run
+make test
+
+# Đóng gói thư mục triển khai độc lập tại dist/linux-x64/ (gồm aubo_demo + libauborobotcontroller.so.2*)
+make deploy
+
+# Kết nối controller ở chế độ dry-run (KHÔNG di chuyển)
+./build/aubo_demo --ip 192.168.1.110 --port 8899 --user aubo --pass 123456 --model i10
+
+# Chạy thực tế trên simulator / robot thật (chỉ gửi lệnh di chuyển khi truyền --move)
+./build/aubo_demo --ip 192.168.1.110 --port 8899 --model i10 --move
+./build/aubo_demo --ip 192.168.1.110 --port 8899 --model i10 --real --move --vel 0.3 --acc 0.3 --payload 2.5
+
+# Chế độ TCP2CANBUS 200 Hz với S-curve + kiểm tra an toàn trên PC (dry-run, thêm --move để stream thật)
+./build/aubo_demo --ip 192.168.1.110 --port 8899 --model i10 --tcp2can --jerk 2.0 --floor-z 0.05
+./build/aubo_demo --ip 192.168.1.110 --port 8899 --model i10 --tcp2can --move --test-reduced
+
+# Dọn dẹp artifact build Linux & dist/linux-x64
+make clean
+```
+
+Để triển khai sang máy Linux x64 khác, chỉ cần chạy `make deploy` và copy thư mục `dist/linux-x64/` sang máy đích rồi chạy trực tiếp `./aubo_demo ...`.
+
+### Windows x64 (MinGW-w64)
 
 ```powershell
 # Build (g++ -std=c++17 -O2 -Wall -Wextra) và copy DLL vào build\
@@ -89,7 +126,9 @@ mingw32-make clean
 
 ## Lưu ý kỹ thuật đã xử lý sẵn
 
-1. **Sửa tên DLL trong import library MinGW**: File `libserviceinterface.a` gốc của AUBO trỏ nhầm tới `serviceinterface1.dll` gây lỗi thiếu DLL lúc chạy (`-1073741515`). `sdk/lib/libserviceinterface.dll.a` đã được tạo lại bằng `gendef` + `dlltool` để trỏ đúng tới `libserviceinterface.dll`.
-2. **Loại bỏ DLL sai kiến trúc / xung đột hệ thống**: Đã loại bỏ `MSVCR100.DLL` (x86) và `msvcrt.dll` ra khỏi `sdk/bin/`.
-3. **Tránh xung đột runtime C++ (`libstdc++-6.dll`, `libwinpthread-1.dll`)**: `Makefile` dùng `-static -Wl,-Bdynamic -lserviceinterface -Wl,-Bstatic` để nhúng tĩnh `libgcc`, `libstdc++` và `libwinpthread` vào file `.exe` trong khi vẫn liên kết động `libserviceinterface.dll`, tránh hoàn toàn lỗi thiếu entry point (`clock_gettime64` trong `libwinpthread-1.dll`) hoặc đụng `libstdc++-6.dll` đi kèm SDK.
-4. **Hạn chế truyền STL qua ranh giới DLL**: Ưu tiên các hàm thuần C (`rs_*` nhận con trỏ/mảng thuần trong `rsdef.h`, `rspidcfg.h`); tránh các API nhận/chứa `std::vector` hoặc `std::string` qua ranh giới DLL.
+1. **Tương thích đa nền tảng Linux & Windows (`src/joint_controller.cpp`)**: Trên Linux, `AuboJointController` sử dụng lớp `ServiceInterface` trong `libauborobotcontroller.so.2.0.16` (đăng nhập qua `--user`/`--pass`, mặc định `aubo`/`123456`, chuyển model offline qua `dlsym` tới `Ikfunc::SetDhParaLen`). Trên Windows, giữ nguyên luồng gọi thuần C (`rs_*`) qua `libserviceinterface.dll`. `src/safety_guard.cpp` dùng kiểm tra compile-time (`HasControlBoardAbnormalFlag`) để tương thích cả `RobotDiagnosis` của SDK Linux v2.0.16 và Windows Force SDK v1.6.0.
+2. **Triển khai độc lập trên Linux (`$ORIGIN` RPATH)**: Binary Linux đặt `RUNPATH=$ORIGIN` và đóng gói `libauborobotcontroller.so.2` + `libauborobotcontroller.so.2.0.16` vào `dist/linux-x64/` (`make deploy`), chỉ phụ thuộc các thư viện hệ thống chuẩn (`libc`, `libstdc++`, `libm`, `libgcc_s`, `libpthread`).
+3. **Sửa tên DLL trong import library MinGW (Windows)**: File `libserviceinterface.a` gốc của AUBO trỏ nhầm tới `serviceinterface1.dll` gây lỗi thiếu DLL lúc chạy (`-1073741515`). `sdk/lib/libserviceinterface.dll.a` đã được tạo lại bằng `gendef` + `dlltool` để trỏ đúng tới `libserviceinterface.dll`.
+4. **Loại bỏ DLL sai kiến trúc / xung đột hệ thống (Windows)**: Đã loại bỏ `MSVCR100.DLL` (x86) và `msvcrt.dll` ra khỏi `sdk/bin/`.
+5. **Tránh xung đột runtime C++ trên Windows (`libstdc++-6.dll`, `libwinpthread-1.dll`)**: `Makefile` dùng `-static -Wl,-Bdynamic -lserviceinterface -Wl,-Bstatic` để nhúng tĩnh `libgcc`, `libstdc++` và `libwinpthread` vào file `.exe` trong khi vẫn liên kết động `libserviceinterface.dll`.
+6. **Hạn chế truyền STL qua ranh giới DLL**: Ưu tiên đọc trường POD trong callback sự kiện (`RobotEventInfo::eventType`, `eventCode`) và API thuần C trên Windows.

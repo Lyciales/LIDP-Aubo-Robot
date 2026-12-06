@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <sstream>
+#include <type_traits>
 
 namespace aubo_safety {
 
@@ -16,6 +17,28 @@ struct VecOps {
         return a.x * b.x + a.y * b.y + a.z * b.z;
     }
 };
+
+template <typename T, typename = void>
+struct HasControlBoardAbnormalFlag : std::false_type {};
+
+template <typename T>
+struct HasControlBoardAbnormalFlag<
+    T,
+    std::void_t<decltype(std::declval<const T&>().controlBoardAbnormalStateFlag)>> : std::true_type {};
+
+template <typename T>
+SafetyCheckResult checkControlBoardAbnormalFlag(const T& diag) {
+    if constexpr (HasControlBoardAbnormalFlag<T>::value) {
+        if (diag.controlBoardAbnormalStateFlag != 0) {
+            return {false, "RobotDiagnosis: controlBoardAbnormalStateFlag=" +
+                               std::to_string(diag.controlBoardAbnormalStateFlag),
+                    0.0};
+        }
+    } else {
+        (void)diag;
+    }
+    return {true, "", 0.0};
+}
 
 }  // namespace
 
@@ -249,10 +272,9 @@ SafetyCheckResult checkDiagnosis(const aubo_robot_namespace::RobotDiagnosis& dia
                            std::to_string(diag.macDataInterruptWarning),
                 0.0};
     }
-    if (diag.controlBoardAbnormalStateFlag != 0) {
-        return {false, "RobotDiagnosis: controlBoardAbnormalStateFlag=" +
-                           std::to_string(diag.controlBoardAbnormalStateFlag),
-                0.0};
+    const SafetyCheckResult cb_chk = checkControlBoardAbnormalFlag(diag);
+    if (!cb_chk.ok) {
+        return cb_chk;
     }
     return {true, "", 0.0};
 }

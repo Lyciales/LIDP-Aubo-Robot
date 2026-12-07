@@ -1,6 +1,6 @@
 # AUBO-i10 SDK (Linux x64 & Windows x64) - C/C++ & PC-side IK Setup
 
-Workspace này hỗ trợ build và triển khai trên cả **Linux x64** (AUBO C++ SDK `libauborobotcontroller.so.2.0.16` từ `AUBO SDK Package/SDK packages/For Linux OS/aubo-sdk-CPP-example.tar.gz`) và **Windows x64** (AUBO Force SDK v1.6.0 từ `AUBO SDK Package\SDK packages\For Windows OS\auboi5-force-sdk-for-windows-x64-v1.6.0.zip`), cấu hình mặc định cho tay máy **AUBO-i10** (hỗ trợ chuyển đổi `--model i10 | i10s | i5`) với bộ giải động học thuận/nghịch (FK/IK) chạy trực tiếp trên PC và module điều khiển `JointMove` / `TCP2CANBUS` 200 Hz.
+Workspace này hỗ trợ build và triển khai trên cả **Linux x64** (AUBO C++ SDK `libauborobotcontroller.so.2.0.16` từ `AUBO SDK Package/SDK packages/For Linux OS/aubo-sdk-CPP-example.tar.gz`) và **Windows x64** (AUBO Force SDK v1.6.0 từ `AUBO SDK Package\SDK packages\For Windows OS\auboi5-force-sdk-for-windows-x64-v1.6.0.zip`), cấu hình mặc định cho tay máy **AUBO-i10** (hỗ trợ chuyển đổi `--model i10 | i10s | i5`) với bộ giải động học thuận/nghịch (FK/IK) chạy trực tiếp trên PC, module điều khiển `JointMove` / `TCP2CANBUS` 200 Hz và bộ kiểm thử mô phỏng qua TCP/IP.
 
 ## Thông số & Giới hạn AUBO-i10 (Mặc định)
 
@@ -26,55 +26,107 @@ Thay vì phụ thuộc bộ giải IK / lập kế hoạch Cartesian bên trong 
 
 1. **Động học thuận & nghịch giải tích trên PC** (`src/aubo_ik.hpp`, `src/aubo_ik.cpp` — namespace `aubo_local`):
    * Tham số hóa theo `RobotSpec` (`robotSpec(RobotModel::AUBO_I10)` mặc định).
+   * Kiểm tra tính hợp lệ của pose/quaternion và sai số hướng (`isValidPose()`, `orientationErrorRad()`).
    * `inverseKinematicsAll()` giải đủ tối đa **8 nghiệm giải tích dạng đóng (closed-form)**.
    * `solveBestIK()` lọc nghiệm nằm trong giới hạn khớp của `RobotSpec`, kiểm tra sai số FK dư và chọn nghiệm có khoảng cách khớp có trọng số nhỏ nhất so với cấu hình hiện tại `q_current` để tránh đảo nhánh đột ngột.
-2. **Điều khiển JointMove & `tcp2canbus` 200 Hz** (`src/joint_controller.hpp`, `src/joint_controller.cpp`, `src/safety_guard.hpp`, `src/trajectory_gen.hpp`, `src/tcp2can_streamer.hpp`):
-   * Kiểm tra chặt giới hạn góc khớp, vận tốc khớp, gia tốc khớp và tải trọng (`0..10 kg` cho AUBO-i10) trước khi gọi SDK.
-   * Khi chạy live với controller, đối chiếu `forwardKinematics(q_curr)` trên PC với pose từ controller (`rs_get_current_waypoint`), nếu lệch `> 1 mm` sẽ từ chối di chuyển để bảo đảm an toàn đúng model robot.
-   * `movePoseViaLocalIK()` giải IK ngay trên PC rồi gửi thẳng góc khớp đích qua `rs_move_joint()`.
-   * Chế độ **`--tcp2can` (200 Hz / 5 ms)** dùng bộ sinh quỹ đạo S-curve 7 đoạn (`generateSCurveTrajectory`, giới hạn vận tốc/gia tốc/jerk và kẹp bước `|Δq_i| <= max_vel_i * dt`), bộ bảo vệ an toàn phía PC (`PcSafetyGuard`: giới hạn khớp, tường ảo/sàn, xi-lanh bảo vệ chân đế, tự va chạm capsule giữa các khâu), và giám sát liên tục `rs_get_robot_safety_status`, `RobotDiagnosis`, `RobotEventCallback` để dừng khẩn cấp ngay khi có lỗi an toàn, va chạm hoặc đứt quãng buffer MAC.
+2. **Sinh quỹ đạo S-curve & Cartesian 200 Hz** (`src/trajectory_gen.hpp`, `src/trajectory_gen.cpp`):
+   * `generateSCurveTrajectory()` sinh quỹ đạo khớp S-curve 7 đoạn chu kỳ `5 ms` (`200 Hz`) kèm kẹp bước từng tick (`clampJointStep()`: `|Δq_i| <= max_vel_i * dt`).
+   * `generateCartesianTrajectory()` lấy mẫu quỹ đạo Cartesian theo tiến độ bậc 5 (`10u³ - 15u⁴ + 6u⁵`), giải IK liên tục theo nghiệm liền trước và tự động kéo dãn thời lượng từ `6 s` tới tối đa `35 s` để bảo đảm không vượt ngưỡng vận tốc, gia tốc và jerk khớp.
+   * `verifyJointTrajectoryIK()` đối chiếu quỹ đạo khớp tham chiếu qua FK/IK để bảo đảm không nhảy nhánh (dùng cho kịch bản điểm kỳ dị `singular`).
+3. **Điều phối thực thi, kiểm tra an toàn & streaming `tcp2canbus` 200 Hz** (`src/joint_controller.hpp/.cpp`, `src/motion_execution.hpp/.cpp`, `src/safety_guard.hpp/.cpp`, `src/tcp2can_streamer.hpp/.cpp`):
+   * `AuboJointController` bọc đa nền tảng `ServiceInterface` (Linux) và `rs_*` C API (Windows), kiểm tra giới hạn góc khớp, vận tốc, gia tốc, tải trọng (`0..10 kg` cho AUBO-i10) và chế độ simulation (`isSimulationMode()`).
+   * `readVerifiedControllerPosition()` đối chiếu `forwardKinematics(q_curr)` trên PC với pose từ controller; nếu lệch vị trí `> 1 mm` (hoặc hướng `> 0.1°` ở chế độ `--require-simulator` / `aubo_sim`) sẽ từ chối di chuyển.
+   * `Tcp2CanStreamer` kiểm tra toàn bộ quỹ đạo trước khi gửi và re-check từng tick trên `PcSafetyGuard` (giới hạn khớp, tường ảo/sàn, xi-lanh bảo vệ chân đế, tự va chạm capsule 3D), đồng thời giám sát fail-closed chu kỳ `dt`, `RobotEventCallback`, `OrpeSafetyStatus`, tùy chọn `RobotDiagnosis` (`poll_diagnosis`) và kiểm tra thoát chế độ `leaveTcp2CanbusMode()`.
+   * `executeTcp2CanMotion()` preflight toàn bộ các chặng (`Approach` / `Path` / `Return`) và bước nối giữa các chặng, mở kết nối telemetry riêng (`WaypointRecorder`) để ghi nhận waypoint từ controller không làm nghẽn luồng stream 200 Hz, sau đó xác minh sai số điểm dừng (`<= 1 mm`, `<= 0.1°` cho hướng và từng khớp) và bám quỹ đạo (`<= 5 mm`, `<= 2°` trên đủ `10/10` phân đoạn đường đi).
 
 ## Cấu trúc thư mục
 
-* Xem tài liệu chi tiết về sơ đồ khối hệ thống, workflow và lưu đồ thuật toán IK / truyền thông tại [README/ARCHITECTURE_AND_WORKFLOW.md](README/ARCHITECTURE_AND_WORKFLOW.md).
+* Tài liệu kiến trúc & lưu đồ thuật toán: [README/ARCHITECTURE_AND_WORKFLOW.md](README/ARCHITECTURE_AND_WORKFLOW.md)
+* Hướng dẫn chạy mô phỏng qua VirtualBox + AuboPE: [README/HUONG-DAN-MO-PHONG.md](README/HUONG-DAN-MO-PHONG.md)
 
 ```text
 .
+├── .gitignore                              # Ignore sdk/, build/, dist/, simulation/, *.o, *.d, *.out
+├── Makefile                                # Tự động nhận diện Linux / Windows (all, sim, run, test, deploy, clean)
+├── README.md
 ├── README/
-│   └── ARCHITECTURE_AND_WORKFLOW.md    # Sơ đồ khối, workflow, lưu đồ thuật toán IK & truyền thông
-├── sdk/
-│   ├── include/                        # Header AUBO Force SDK v1.6.0 (Windows C API)
-│   ├── lib/
-│   │   ├── libserviceinterface.def     # Danh sách hàm export (146 hàm C API)
-│   │   ├── libserviceinterface.dll.a   # Import library cho MinGW g++ (đã sửa tên DLL)
-│   │   └── libserviceinterface.lib     # Import library cho MSVC (Visual Studio)
-│   ├── bin/                            # Runtime x64 DLLs cho Windows
-│   └── linux/
-│       ├── include/                    # Header AUBO C++ SDK cho Linux (serviceinterface.h, AuboRobotMetaType.h, ...)
-│       └── lib/x64/                    # libauborobotcontroller.so.2.0.16 (+ symlinks & .a)
+│   ├── ARCHITECTURE_AND_WORKFLOW.md        # Sơ đồ khối, workflow, lưu đồ thuật toán IK, quỹ đạo & truyền thông
+│   └── HUONG-DAN-MO-PHONG.md               # Hướng dẫn cấu hình VM, chạy mô phỏng & ma trận module
 ├── src/
-│   ├── aubo_ik.hpp / aubo_ik.cpp             # Bộ giải FK/IK giải tích chạy trên PC (i10 / i10s / i5)
-│   ├── joint_controller.hpp / .cpp           # Wrapper điều khiển rs_move_joint & kiểm tra giới hạn
-│   ├── safety_guard.hpp / .cpp               # Tường ảo, giới hạn khớp, tự va chạm capsule & diagnosis
-│   ├── trajectory_gen.hpp / .cpp             # Bộ sinh quỹ đạo S-curve 7 đoạn 200 Hz & kẹp bước
-│   ├── tcp2can_streamer.hpp / .cpp           # Streaming 5 ms + callback sự kiện + chốt dừng an toàn
-│   └── main.cpp                              # Benchmark offline & CLI điều khiển robot
-└── Makefile
+│   ├── aubo_ik.hpp / aubo_ik.cpp           # Bộ giải FK/IK giải tích & kiểm tra pose/orientation (i10 / i10s / i5)
+│   ├── joint_controller.hpp / .cpp         # Wrapper đa nền tảng (ServiceInterface trên Linux / rs_* trên Windows)
+│   ├── motion_execution.hpp / .cpp         # Điều phối nhiều chặng, kiểm tra FK/điểm dừng/bám đường & telemetry
+│   ├── safety_guard.hpp / .cpp             # Tường ảo, giới hạn khớp, tự va chạm capsule & diagnosis/ORPE
+│   ├── trajectory_gen.hpp / .cpp           # Sinh quỹ đạo S-curve 7 đoạn, Cartesian 200 Hz & verifyJointTrajectoryIK
+│   ├── tcp2can_streamer.hpp / .cpp         # Streaming 5 ms fail-closed + callback sự kiện + chốt dừng an toàn
+│   ├── main.cpp                            # CLI aubo_demo (offline benchmark & điều khiển live)
+│   └── sim_src/
+│       ├── main.cpp                        # CLI aubo_sim cho các kịch bản mô phỏng & fault_checks
+│       └── scenarios.hpp / scenarios.cpp   # Kịch bản spiral, helical_rot, singular, figure8, linear_rpy
+├── sdk/                                    # Thư viện SDK cài cục bộ (bị ignore trong .gitignore)
+│   ├── linux/{include,lib/x64}             # AUBO C++ SDK Linux (libauborobotcontroller.so.2.0.16)
+│   └── {include,lib,bin}                   # AUBO Force SDK v1.6.0 Windows x64
+├── build/                                  # Binary & thư viện runtime sau khi build (bị ignore)
+├── dist/                                   # Gói triển khai độc lập tạo bởi make deploy (bị ignore)
+└── simulation/                             # Script run-sim & máy ảo VirtualBox cục bộ (bị ignore)
 ```
 
 ## Build & Chạy
 
-### Mô phỏng AUBO-i10 qua TCP/IP
+### Chuẩn bị SDK cục bộ khi mới clone repo (Linux x64)
 
-Máy ảo VirtualBox nằm trong `simulation/vm/`. Từ thư mục gốc, chạy `./simulation/run-sim spiral`, `./simulation/run-sim helical_rot` hoặc `./simulation/run-sim singular` để gửi quỹ đạo 200 Hz đến AuboPE. Mã nguồn nằm trong `src/sim_src/`. Xem cấu hình mạng host-only và chế độ dry-run trong [hướng dẫn mô phỏng](README/HUONG-DAN-MO-PHONG.md).
+Do `sdk/` được đưa vào [`.gitignore`](.gitignore) để repo chỉ theo dõi mã nguồn, nếu bạn vừa clone mới trên Linux, hãy giải nén lại bộ Linux SDK từ gói sẵn có:
+
+```bash
+mkdir -p sdk/linux/include sdk/linux/lib/x64 /tmp/aubo_linux_sdk
+tar -xzf "AUBO SDK Package/SDK packages/For Linux OS/aubo-sdk-CPP-example.tar.gz" -C /tmp/aubo_linux_sdk
+cp -a /tmp/aubo_linux_sdk/aubo-sdk-example/src/dependents/robotSDK/inc/. sdk/linux/include/
+cp -a /tmp/aubo_linux_sdk/aubo-sdk-example/src/dependents/robotSDK/lib/linux_x64/. sdk/linux/lib/x64/
+rm -rf /tmp/aubo_linux_sdk
+```
+
+### Mô phỏng AUBO-i10 qua TCP/IP (VirtualBox + AuboPE)
+
+Máy ảo VirtualBox nằm trong `simulation/vm/` và script điều phối nằm ở `simulation/run-sim` (toàn bộ `simulation/` được bỏ qua trong `.gitignore`). Mã nguồn kịch bản C++ nằm trong [`src/sim_src/`](src/sim_src/) và được build bằng `make sim` thành `build/aubo_sim`.
+
+Từ thư mục gốc trên máy Linux chủ:
+
+```bash
+# Kiểm tra toàn bộ lệnh mô phỏng
+./simulation/run-sim options
+
+# Thiết lập mạng host-only (vboxnet0) & kiểm tra kết nối + chế độ Simulation Robot + FK
+./simulation/run-sim network
+./simulation/run-sim check
+
+# Bài thử dịch chuyển 30 mm (aubo_demo với --require-simulator --vel 0.1 --acc 0.2)
+./simulation/run-sim move          # JointMove
+./simulation/run-sim check-200hz   # TCP2Can dry-run
+./simulation/run-sim tcp2can       # TCP2Can 200 Hz thật trên VM
+
+# Các kịch bản bám quỹ đạo & điểm kỳ dị (hỗ trợ thêm --dry-run hoặc --offline)
+./simulation/run-sim spiral
+./simulation/run-sim helical_rot
+./simulation/run-sim singular
+./simulation/run-sim figure8
+./simulation/run-sim linear_rpy
+
+# Kiểm thử lỗi từ chối offline của IK và TCP2Can
+./simulation/run-sim fault_checks
+```
+
+Xem chi tiết cấu hình mạng host-only, điều kiện `PASS` và xử lý lỗi tại [README/HUONG-DAN-MO-PHONG.md](README/HUONG-DAN-MO-PHONG.md).
 
 ### Linux x64 (Khuyến nghị cho triển khai)
 
 `Makefile` tự động nhận diện Linux và liên kết với `sdk/linux/lib/x64/libauborobotcontroller.so` kèm `-Wl,-rpath,'$ORIGIN'`, giúp gói binary tự nạp `.so` cùng thư mục mà không cần cấu hình `LD_LIBRARY_PATH`.
 
 ```bash
-# Build (g++ -std=c++17 -O2 -Wall -Wextra) và copy libauborobotcontroller.so.2* vào build/
+# Build aubo_demo (g++ -std=c++17 -O2 -Wall -Wextra) và copy libauborobotcontroller.so.2* vào build/
 make
+
+# Build bộ kịch bản mô phỏng aubo_sim vào build/aubo_sim
+make sim
 
 # Chạy kiểm thử offline mặc định (AUBO-i10) hoặc toàn bộ 3 model (i10, i10s, i5)
 make run
@@ -83,11 +135,16 @@ make test
 # Đóng gói thư mục triển khai độc lập tại dist/linux-x64/ (gồm aubo_demo + libauborobotcontroller.so.2*)
 make deploy
 
+# Chạy trực tiếp aubo_sim từ build/
+./build/aubo_sim fault_checks
+./build/aubo_sim spiral --offline
+./build/aubo_sim spiral 192.168.100.1 --dry-run
+
 # Kết nối controller ở chế độ dry-run (KHÔNG di chuyển)
 ./build/aubo_demo --ip 192.168.1.110 --port 8899 --user aubo --pass 123456 --model i10
 
-# Chạy thực tế trên simulator / robot thật (chỉ gửi lệnh di chuyển khi truyền --move)
-./build/aubo_demo --ip 192.168.1.110 --port 8899 --model i10 --move
+# Chạy trên simulator (bắt buộc controller xác nhận RobotModeSimulator) hoặc robot thật (--real)
+./build/aubo_demo --ip 192.168.100.1 --port 8899 --model i10 --require-simulator --move
 ./build/aubo_demo --ip 192.168.1.110 --port 8899 --model i10 --real --move --vel 0.3 --acc 0.3 --payload 2.5
 
 # Chế độ TCP2CANBUS 200 Hz với S-curve + kiểm tra an toàn trên PC (dry-run, thêm --move để stream thật)
@@ -131,8 +188,8 @@ mingw32-make clean
 ## Lưu ý kỹ thuật đã xử lý sẵn
 
 1. **Tương thích đa nền tảng Linux & Windows (`src/joint_controller.cpp`)**: Trên Linux, `AuboJointController` sử dụng lớp `ServiceInterface` trong `libauborobotcontroller.so.2.0.16` (đăng nhập qua `--user`/`--pass`, mặc định `aubo`/`123456`, chuyển model offline qua `dlsym` tới `Ikfunc::SetDhParaLen`). Trên Windows, giữ nguyên luồng gọi thuần C (`rs_*`) qua `libserviceinterface.dll`. `src/safety_guard.cpp` dùng kiểm tra compile-time (`HasControlBoardAbnormalFlag`) để tương thích cả `RobotDiagnosis` của SDK Linux v2.0.16 và Windows Force SDK v1.6.0.
-2. **Triển khai độc lập trên Linux (`$ORIGIN` RPATH)**: Binary Linux đặt `RUNPATH=$ORIGIN` và đóng gói `libauborobotcontroller.so.2` + `libauborobotcontroller.so.2.0.16` vào `dist/linux-x64/` (`make deploy`), chỉ phụ thuộc các thư viện hệ thống chuẩn (`libc`, `libstdc++`, `libm`, `libgcc_s`, `libpthread`).
-3. **Sửa tên DLL trong import library MinGW (Windows)**: File `libserviceinterface.a` gốc của AUBO trỏ nhầm tới `serviceinterface1.dll` gây lỗi thiếu DLL lúc chạy (`-1073741515`). `sdk/lib/libserviceinterface.dll.a` đã được tạo lại bằng `gendef` + `dlltool` để trỏ đúng tới `libserviceinterface.dll`.
-4. **Loại bỏ DLL sai kiến trúc / xung đột hệ thống (Windows)**: Đã loại bỏ `MSVCR100.DLL` (x86) và `msvcrt.dll` ra khỏi `sdk/bin/`.
-5. **Tránh xung đột runtime C++ trên Windows (`libstdc++-6.dll`, `libwinpthread-1.dll`)**: `Makefile` dùng `-static -Wl,-Bdynamic -lserviceinterface -Wl,-Bstatic` để nhúng tĩnh `libgcc`, `libstdc++` và `libwinpthread` vào file `.exe` trong khi vẫn liên kết động `libserviceinterface.dll`.
-6. **Hạn chế truyền STL qua ranh giới DLL**: Ưu tiên đọc trường POD trong callback sự kiện (`RobotEventInfo::eventType`, `eventCode`) và API thuần C trên Windows.
+2. **Triển khai độc lập trên Linux (`$ORIGIN` RPATH) & cập nhật `.so` nguyên tử**: Binary Linux (`aubo_demo`, `aubo_sim`) đặt `RUNPATH=$ORIGIN` và copy `libauborobotcontroller.so.2*` vào `build/` bằng `mktemp` + `mv -Tf` để không làm lỗi tiến trình đang chạy; gói triển khai sạch được gom tại `dist/linux-x64/` (`make deploy`) và chỉ phụ thuộc thư viện hệ thống chuẩn (`libc`, `libstdc++`, `libm`, `libgcc_s`, `libpthread`).
+3. **Fail-closed khi stream TCP2CANBUS & tách kênh telemetry (`src/tcp2can_streamer.cpp`, `src/motion_execution.cpp`)**: `Tcp2CanStreamer` từ chối/dừng ngay nếu `dt` không hợp lệ, đăng ký `RobotEventCallback` thất bại, đọc `OrpeSafetyStatus` hoặc `RobotDiagnosis` thất bại, hoặc thoát `leaveTcp2CanbusMode()` thất bại. Ở chế độ simulator (`--require-simulator` / `aubo_sim`), `poll_diagnosis` được tự động tắt vì AuboPE không hỗ trợ RPC chẩn đoán phần cứng; đồng thời `WaypointRecorder` mở một kết nối SDK riêng để thu mẫu phản hồi mà không làm trễ chu kỳ gửi lệnh 5 ms.
+4. **Thoát sạch phiên simulator trên Linux (`finishControllerProcess`)**: Với phiên chạy 1 lần kết nối simulator trên Linux, `finishControllerProcess()` flush `stdout`/`stderr` rồi gọi `std::_Exit()` sau khi đã dừng chuyển động và tắt đẩy waypoint, tránh luồng nhận nền của SDK Linux truy cập descriptor đã đóng khi logout.
+5. **Phạm vi theo dõi Git (`.gitignore`)**: Ignore toàn bộ `sdk/`, `build/`, `dist/`, `simulation/`, `*.o`, `*.d`, `*.out`; chỉ track mã nguồn (`src/`), cấu hình build/IDE (`Makefile`, `.vscode/`), và tài liệu (`README.md`, `README/`).
+6. **Xử lý runtime Windows (MinGW-w64)**: `sdk/lib/libserviceinterface.dll.a` được tạo lại để trỏ đúng `libserviceinterface.dll` (thay cho `serviceinterface1.dll`); loại bỏ `MSVCR100.DLL` (x86) và `msvcrt.dll` khỏi `sdk/bin/`; `Makefile` dùng `-static -Wl,-Bdynamic -lserviceinterface -Wl,-Bstatic` để nhúng tĩnh runtime C++/pthread của MinGW; trong callback sự kiện chỉ đọc trường POD (`eventType`, `eventCode`), tránh truyền STL qua ranh giới DLL.

@@ -64,6 +64,10 @@ Thay vì phụ thuộc bộ giải IK / lập kế hoạch Cartesian bên trong 
 
 ## Build & Chạy
 
+### Mô phỏng AUBO-i10 qua TCP/IP
+
+Máy ảo VirtualBox nằm trong `simulation/vm/`. Từ thư mục gốc, chạy `./simulation/run-sim spiral`, `./simulation/run-sim helical_rot` hoặc `./simulation/run-sim singular` để gửi quỹ đạo 200 Hz đến AuboPE. Mã nguồn nằm trong `simulation/sim_src/`. Xem cấu hình mạng host-only và chế độ dry-run trong [hướng dẫn mô phỏng](README/HUONG-DAN-MO-PHONG.md).
+
 ### Linux x64 (Khuyến nghị cho triển khai)
 
 `Makefile` tự động nhận diện Linux và liên kết với `sdk/linux/lib/x64/libauborobotcontroller.so` kèm `-Wl,-rpath,'$ORIGIN'`, giúp gói binary tự nạp `.so` cùng thư mục mà không cần cấu hình `LD_LIBRARY_PATH`.

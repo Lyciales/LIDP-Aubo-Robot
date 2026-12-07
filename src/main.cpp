@@ -387,6 +387,7 @@ int runLiveController(
     const std::string& username,
     const std::string& password,
     bool real_robot,
+    bool require_simulator,
     bool execute_move,
     bool use_tcp2can,
     bool test_reduced,
@@ -405,11 +406,17 @@ int runLiveController(
         return 1;
     }
     std::cout << "Connected: " << (ctrl.isConnected() ? "true" : "false") << "\n";
+    if (require_simulator) {
+        if (!ctrl.isSimulationMode()) {
+            std::cerr << "The controller did not confirm Simulation Robot mode.\n";
+            return 1;
+        }
+        std::cout << "Controller work mode: Simulation Robot\n";
+    }
 
     aubo_local::JointArray q_curr{};
     aubo_local::Pose p_sdk{};
     if (!ctrl.getCurrentJoints(q_curr, &p_sdk)) {
-        ctrl.disconnect();
         return 1;
     }
 
@@ -424,26 +431,43 @@ int runLiveController(
     if (fk_diff > 1e-3) {
         std::cerr << "[SAFETY] PC-FK mismatch > 1 mm vs controller pose! "
                   << "Check robot model (--model i10 / i10s / i5) or calibrated DH parameters.\n";
-        ctrl.disconnect();
         return 1;
     }
 
     aubo_local::Pose target_pose = p_local;
     target_pose.pos.z += 0.03;  // +30 mm Z offset
-    printPose("Target pose (+30mm Z):", target_pose);
+    auto ik_res = aubo_local::solveBestIK(target_pose, q_curr, spec);
+    const char* target_label = "Target pose (+30mm Z):";
+    if (require_simulator && (!ik_res.ok || ik_res.pos_err > 1e-5)) {
+        // The simulator can boot at full extension, where +Z is out of reach.
+        target_pose.pos.z = p_local.pos.z - 0.03;
+        target_label = "Target pose (-30mm Z):";
+        ik_res = aubo_local::solveBestIK(target_pose, q_curr, spec);
+    }
+    printPose(target_label, target_pose);
+    if (!ik_res.ok || ik_res.pos_err > 1e-5) {
+        std::cerr << "[Controller] Local PC IK failed to find a valid solution (ok="
+                  << ik_res.ok << ", pos_err=" << ik_res.pos_err << ")\n";
+        return 1;
+    }
+    std::cout << "Local PC IK solved in " << std::fixed << std::setprecision(2)
+              << ik_res.solve_time_us << " us (pos_err=" << std::scientific
+              << std::setprecision(2) << ik_res.pos_err << " m)\n";
+    printJoints("Target joint cmd:", ik_res.joints);
+
+    const auto verify_simulated_pose = [&ctrl](const char* phase, const aubo_local::Pose& expected) {
+        aubo_local::JointArray measured_joints{};
+        aubo_local::Pose measured_pose{};
+        if (!ctrl.getCurrentJoints(measured_joints, &measured_pose)) {
+            return false;
+        }
+        const double error = aubo_local::positionError(measured_pose.pos, expected.pos);
+        std::cout << std::scientific << std::setprecision(3)
+                  << "Controller measured simulated " << phase << " error: " << error << " m\n";
+        return error <= 1e-3;
+    };
 
     if (use_tcp2can) {
-        const aubo_local::IkResult ik_res = aubo_local::solveBestIK(target_pose, q_curr, spec);
-        if (!ik_res.ok || ik_res.pos_err > 1e-5) {
-            std::cerr << "[TCP2CAN] Local PC IK failed\n";
-            ctrl.disconnect();
-            return 1;
-        }
-        std::cout << "Local PC IK solved in " << std::fixed << std::setprecision(2)
-                  << ik_res.solve_time_us << " us (pos_err=" << std::scientific
-                  << std::setprecision(2) << ik_res.pos_err << " m)\n";
-        printJoints("Target joint cmd:", ik_res.joints);
-
         aubo_safety::PcSafetyGuard guard(spec);
         aubo_safety::WorkspaceBounds wb = guard.workspace();
         wb.min_z = floor_z;
@@ -462,16 +486,15 @@ int runLiveController(
                   << m_out.duration_s << " s), back=" << m_back.num_points << " pts ("
                   << m_back.duration_s << " s)\n";
 
-        if (execute_move) {
-            if (!ctrl.startup(real_robot, vel, acc, payload_kg)) {
-                ctrl.disconnect();
-                return 1;
-            }
+        if (execute_move && !ctrl.startup(real_robot, vel, acc, payload_kg)) {
+            return 1;
         }
 
         aubo_stream::Tcp2CanStreamer streamer;
         aubo_stream::StreamConfig scfg;
         scfg.dt = lim.dt;
+        // AuboPE's virtual controller does not answer the hardware diagnosis RPC.
+        scfg.poll_diagnosis = !require_simulator;
         scfg.dry_run = !execute_move;
         scfg.enter_reduced_mode = test_reduced;
 
@@ -480,16 +503,23 @@ int runLiveController(
         std::cout << "Stream OUT: ok=" << (ok_all ? "true" : "false")
                   << ", sent=" << rep_out.points_sent << "/" << rep_out.total_points
                   << ", avg_tick=" << rep_out.avg_tick_ms << " ms"
-                  << ", max_tick=" << rep_out.max_tick_ms << " ms"
-                  << ", mac_buf=[" << rep_out.min_mac_buf << "," << rep_out.max_mac_buf << "]\n";
+                  << ", max_tick=" << rep_out.max_tick_ms << " ms";
+        if (scfg.poll_diagnosis) {
+            std::cout << ", mac_buf=[" << rep_out.min_mac_buf << "," << rep_out.max_mac_buf << "]";
+        }
+        std::cout << "\n";
         if (!ok_all) {
             std::cerr << "Stream OUT halted: " << rep_out.halt_reason << "\n";
+        }
+        if (ok_all && execute_move && require_simulator) {
+            ok_all = verify_simulated_pose("target", target_pose);
         }
 
         if (ok_all) {
             aubo_stream::StreamReport rep_back{};
             ok_all = streamer.streamTrajectory(ctrl, traj_back, guard, lim, scfg, rep_back);
-            std::cout << "Stream BACK: ok=" << (ok_all ? "true" : "false")
+            std::cout << std::fixed << std::setprecision(3)
+                      << "Stream BACK: ok=" << (ok_all ? "true" : "false")
                       << ", sent=" << rep_back.points_sent << "/" << rep_back.total_points
                       << ", avg_tick=" << rep_back.avg_tick_ms << " ms"
                       << ", max_tick=" << rep_back.max_tick_ms << " ms\n";
@@ -497,50 +527,39 @@ int runLiveController(
                 std::cerr << "Stream BACK halted: " << rep_back.halt_reason << "\n";
             }
         }
+        if (ok_all && execute_move && require_simulator) {
+            ok_all = verify_simulated_pose("return", p_local);
+        }
 
         if (execute_move) {
             ctrl.shutdown();
         } else {
             std::cout << "Dry-run complete (no tcp2canbus stream sent; pass --move to execute).\n";
         }
-        ctrl.disconnect();
         return ok_all ? 0 : 1;
     }
 
     if (execute_move) {
         if (!ctrl.startup(real_robot, vel, acc, payload_kg)) {
-            ctrl.disconnect();
+            return 1;
+        }
+        if (!ctrl.moveJoint(ik_res.joints)) {
+            ctrl.shutdown();
             return 1;
         }
     }
 
-    aubo_local::IkResult ik_res;
-    const bool ok_move1 = ctrl.movePoseViaLocalIK(
-        target_pose, q_curr, &ik_res, true, !execute_move);
-
-    if (!ok_move1) {
-        if (execute_move) {
-            ctrl.shutdown();
-        }
-        ctrl.disconnect();
-        return 1;
-    }
-
-    std::cout << "Local PC IK solved in " << std::fixed << std::setprecision(2)
-              << ik_res.solve_time_us << " us (pos_err=" << std::scientific
-              << std::setprecision(2) << ik_res.pos_err << " m)\n";
-    printJoints("Target joint cmd:", ik_res.joints);
-
     bool ok_back = true;
     if (execute_move) {
-        std::cout << "Moved +30mm Z via rs_move_joint. Returning to initial pose...\n";
-        ok_back = ctrl.moveJoint(q_curr, true);
+        const bool reached = !require_simulator || verify_simulated_pose("target", target_pose);
+        std::cout << "Returning to initial pose via JointMove...\n";
+        ok_back = ctrl.moveJoint(q_curr) &&
+                  (!require_simulator || verify_simulated_pose("return", p_local)) && reached;
         ctrl.shutdown();
     } else {
         std::cout << "Dry-run complete (no rs_move_joint sent; pass --move to execute).\n";
     }
 
-    ctrl.disconnect();
     return ok_back ? 0 : 1;
 }
 
@@ -553,6 +572,7 @@ int main(int argc, char* argv[]) {
     std::string username = "aubo";
     std::string password = "123456";
     bool real_robot = false;
+    bool require_simulator = false;
     bool execute_move = false;
     bool use_tcp2can = false;
     bool test_reduced = false;
@@ -580,6 +600,8 @@ int main(int argc, char* argv[]) {
             password = argv[++i];
         } else if (arg == "--real") {
             real_robot = true;
+        } else if (arg == "--require-simulator") {
+            require_simulator = true;
         } else if (arg == "--move") {
             execute_move = true;
         } else if (arg == "--tcp2can") {
@@ -602,12 +624,17 @@ int main(int argc, char* argv[]) {
                       << "  " << prog << " [--model i10|i10s|i5] [--floor-z 0.05] [--jerk 2.0]\n"
                       << "      Run offline FK/IK, safety guard, and 200Hz S-curve verification\n"
                       << "  " << prog << " --ip <IP> [--port 8899] [--user aubo] [--pass 123456] [--model i10|i10s|i5]\n"
-                      << "                [--tcp2can] [--test-reduced] [--real] [--move]\n"
+                      << "                [--tcp2can] [--test-reduced] [--real | --require-simulator] [--move]\n"
                       << "                [--vel 0.5] [--acc 0.5] [--jerk 2.0] [--floor-z 0.05] [--payload 0.0]\n";
             return 0;
         } else if (arg[0] != '-' && ip.empty()) {
             ip = arg;
         }
+    }
+
+    if (require_simulator && (real_robot || ip.empty())) {
+        std::cerr << "--require-simulator requires a controller IP and cannot be used with --real.\n";
+        return 1;
     }
 
     const aubo_local::RobotSpec spec = aubo_local::robotSpec(model);
@@ -623,9 +650,17 @@ int main(int argc, char* argv[]) {
         ip.empty()
             ? runOfflineVerification(ctrl, floor_z, jerk)
             : runLiveController(
-                  ctrl, ip, port, username, password, real_robot, execute_move, use_tcp2can,
-                  test_reduced, vel, acc, jerk, floor_z, payload_kg);
+                  ctrl, ip, port, username, password, real_robot, require_simulator, execute_move,
+                  use_tcp2can, test_reduced, vel, acc, jerk, floor_z, payload_kg);
 
+#ifndef _WIN32
+    if (require_simulator) {
+        // The Linux SDK's receive thread can access a closed socket during logout.
+        std::cout.flush();
+        std::cerr.flush();
+        std::_Exit(exit_code);
+    }
+#endif
     ctrl.uninitialize();
     return exit_code;
 }

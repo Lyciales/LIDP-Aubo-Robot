@@ -266,7 +266,7 @@ bool Tcp2CanStreamer::streamTrajectory(
             }
 
             aubo_robot_namespace::RobotDiagnosis diag;
-            if (ctrl.getDiagnosisInfo(diag)) {
+            if (cfg.poll_diagnosis && ctrl.getDiagnosisInfo(diag)) {
                 have_buf_sample = true;
                 min_buf = std::min(min_buf, diag.macTargetPosDataSize);
                 max_buf = std::max(max_buf, diag.macTargetPosDataSize);

@@ -13,12 +13,12 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "ARCHITECTURE_AND_WORKFLOW.md",
+                "file": "HUONG-DAN-MO-PHONG.md",
                 "mode": "preview",
                 "source": false
               },
               "icon": "lucide-file",
-              "title": "ARCHITECTURE_AND_WORKFLOW"
+              "title": "HUONG-DAN-MO-PHONG"
             }
           }
         ]
@@ -190,6 +190,8 @@
   },
   "active": "afba38444c7fdcd4",
   "lastOpenFiles": [
+    "verification.log.md",
+    "HUONG-DAN-MO-PHONG.md",
     "README.md",
     "ARCHITECTURE_AND_WORKFLOW.md"
   ]

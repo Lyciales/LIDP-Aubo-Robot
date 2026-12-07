@@ -42,6 +42,7 @@ public:
         const std::string& password = "123456");
     void disconnect();
     bool isConnected() const;
+    bool isSimulationMode() const;
 
     bool startup(
         bool real_robot = false,

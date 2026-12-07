@@ -5,6 +5,9 @@ sdk/
 build/
 dist/
 
+# Local simulation files and VirtualBox VM
+simulation/
+
 # Compiled object & dependency files
 *.o
 *.d

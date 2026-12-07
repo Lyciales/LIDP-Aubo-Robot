@@ -21,6 +21,7 @@ struct StreamConfig {
     bool dry_run = true;
     bool enter_reduced_mode = false;
     bool register_event_callback = true;
+    bool poll_diagnosis = true;
 };
 
 struct StreamReport {

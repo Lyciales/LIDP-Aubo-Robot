@@ -171,6 +171,19 @@ bool AuboJointController::isConnected() const {
     return status;
 }
 
+bool AuboJointController::isSimulationMode() const {
+    if (!connected_) {
+        return false;
+    }
+    aubo_robot_namespace::RobotWorkMode mode{};
+#ifdef _WIN32
+    const int ret = rs_get_work_mode(rshd_, &mode);
+#else
+    const int ret = service_->robotServiceGetRobotWorkMode(mode);
+#endif
+    return ret == kSdkSucc && mode == aubo_robot_namespace::RobotModeSimulator;
+}
+
 bool AuboJointController::startup(
     bool real_robot,
     double max_vel,

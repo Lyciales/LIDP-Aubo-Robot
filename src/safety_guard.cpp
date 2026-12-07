@@ -218,6 +218,9 @@ SafetyCheckResult PcSafetyGuard::checkStep(
         }
         const double dq = std::fabs(q_next[i] - q_prev[i]);
         const double max_step = max_vel[i] * dt;
+        if (!std::isfinite(max_step) || max_step < 0.0) {
+            return {false, "Invalid velocity limit at J" + std::to_string(i + 1), 0.0};
+        }
         if (dq > max_step + 1e-9) {
             std::ostringstream oss;
             oss << "Per-tick velocity step exceeded at J" << (i + 1)

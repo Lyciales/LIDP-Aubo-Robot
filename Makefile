@@ -6,8 +6,8 @@ SHELL := cmd.exe
 CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Isdk/include
 LDFLAGS := -Lsdk/lib -static -Wl,-Bdynamic -lserviceinterface -lwinmm -Wl,-Bstatic
 TARGET := $(BUILD_DIR)\aubo_demo.exe
-SRCS := src\main.cpp src\aubo_ik.cpp src\joint_controller.cpp src\safety_guard.cpp src\trajectory_gen.cpp src\tcp2can_streamer.cpp
-DEPS := src\aubo_ik.hpp src\joint_controller.hpp src\safety_guard.hpp src\trajectory_gen.hpp src\tcp2can_streamer.hpp
+SRCS := src\main.cpp src\aubo_ik.cpp src\joint_controller.cpp src\safety_guard.cpp src\trajectory_gen.cpp src\tcp2can_streamer.cpp src\motion_execution.cpp
+DEPS := src\aubo_ik.hpp src\joint_controller.hpp src\safety_guard.hpp src\trajectory_gen.hpp src\tcp2can_streamer.hpp src\motion_execution.hpp
 
 .PHONY: all run test clean
 
@@ -33,26 +33,32 @@ else
 SHELL := /bin/bash
 SDK_INC_DIR := sdk/linux/include
 SDK_LIB_DIR := sdk/linux/lib/x64
+SDK_RUNTIME := $(addprefix $(BUILD_DIR)/,$(notdir $(wildcard $(SDK_LIB_DIR)/libauborobotcontroller.so.2*)))
 CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -isystem $(SDK_INC_DIR)
 LDFLAGS := -L$(SDK_LIB_DIR) -Wl,-rpath,'$$ORIGIN' -lauborobotcontroller -lpthread -ldl
 TARGET := $(BUILD_DIR)/aubo_demo
-SRCS := src/main.cpp src/aubo_ik.cpp src/joint_controller.cpp src/safety_guard.cpp src/trajectory_gen.cpp src/tcp2can_streamer.cpp
-DEPS := src/aubo_ik.hpp src/joint_controller.hpp src/safety_guard.hpp src/trajectory_gen.hpp src/tcp2can_streamer.hpp
+SRCS := src/main.cpp src/aubo_ik.cpp src/joint_controller.cpp src/safety_guard.cpp src/trajectory_gen.cpp src/tcp2can_streamer.cpp src/motion_execution.cpp
+DEPS := src/aubo_ik.hpp src/joint_controller.hpp src/safety_guard.hpp src/trajectory_gen.hpp src/tcp2can_streamer.hpp src/motion_execution.hpp
 SIM_TARGET := $(BUILD_DIR)/aubo_sim
-SIM_DIR := simulation/sim_src
+SIM_DIR := src/sim_src
 SIM_SRCS := $(filter-out src/main.cpp,$(SRCS)) $(SIM_DIR)/main.cpp $(SIM_DIR)/scenarios.cpp
 
 .PHONY: all run test deploy sim clean
 
-all: $(TARGET)
-	cp -a $(SDK_LIB_DIR)/libauborobotcontroller.so.2* $(BUILD_DIR)/
+all: $(TARGET) $(SDK_RUNTIME)
 
 $(TARGET): $(SRCS) $(DEPS)
 	mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
-sim: $(SIM_TARGET)
-	cp -a $(SDK_LIB_DIR)/libauborobotcontroller.so.2* $(BUILD_DIR)/
+sim: $(SIM_TARGET) $(SDK_RUNTIME)
+
+# Replace SDK files atomically so an active process keeps its mapped library.
+$(SDK_RUNTIME): $(BUILD_DIR)/%: $(SDK_LIB_DIR)/%
+	mkdir -p $(BUILD_DIR)
+	tmpdir=$$(mktemp -d "$(BUILD_DIR)/.sdk.XXXXXX") && \
+		trap 'rm -rf "$$tmpdir"' EXIT && \
+		cp -a "$<" "$$tmpdir/" && mv -Tf "$$tmpdir/$(@F)" "$@"
 
 $(SIM_TARGET): $(SIM_SRCS) $(DEPS) $(SIM_DIR)/scenarios.hpp
 	mkdir -p $(BUILD_DIR)

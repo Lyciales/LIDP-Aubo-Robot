@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <iomanip>
 #include <iostream>
 #include <random>
@@ -11,6 +12,7 @@
 
 #include "aubo_ik.hpp"
 #include "joint_controller.hpp"
+#include "motion_execution.hpp"
 #include "safety_guard.hpp"
 #include "tcp2can_streamer.hpp"
 #include "trajectory_gen.hpp"
@@ -402,37 +404,31 @@ int runLiveController(
               << ", transport=" << (use_tcp2can ? "TCP2CANBUS-200Hz" : "MOVE_JOINT")
               << ", action=" << (execute_move ? "MOVE" : "DRY-RUN") << ") ===\n";
 
-    if (!ctrl.connect(ip, port, username, password)) {
+    aubo_motion::RunOptions options;
+    options.ip = ip;
+    options.port = port;
+    options.username = username;
+    options.password = password;
+    options.simulator_only = require_simulator;
+    options.real_robot = real_robot;
+    options.velocity = vel;
+    options.acceleration = acc;
+    options.jerk = jerk;
+    options.payload_kg = payload_kg;
+    options.stream.dry_run = !execute_move;
+    options.stream.enter_reduced_mode = test_reduced;
+
+    aubo_motion::ControllerPosition position;
+    if (!aubo_motion::readVerifiedControllerPosition(ctrl, options, position)) {
         return 1;
     }
-    std::cout << "Connected: " << (ctrl.isConnected() ? "true" : "false") << "\n";
-    if (require_simulator) {
-        if (!ctrl.isSimulationMode()) {
-            std::cerr << "The controller did not confirm Simulation Robot mode.\n";
-            return 1;
-        }
-        std::cout << "Controller work mode: Simulation Robot\n";
-    }
-
-    aubo_local::JointArray q_curr{};
-    aubo_local::Pose p_sdk{};
-    if (!ctrl.getCurrentJoints(q_curr, &p_sdk)) {
-        return 1;
-    }
-
-    const aubo_local::Pose p_local = aubo_local::forwardKinematics(q_curr, spec.dh);
-    const double fk_diff = aubo_local::positionError(p_local.pos, p_sdk.pos);
+    const auto& q_curr = position.joints;
+    const auto& p_local = position.local;
     printJoints("Current joints:", q_curr);
-    printPose("SDK current pose:  ", p_sdk);
+    printPose("SDK current pose:  ", position.measured);
     printPose("PC-FK current pose:", p_local);
     std::cout << "FK discrepancy vs controller: " << std::scientific << std::setprecision(3)
-              << fk_diff << " m\n";
-
-    if (fk_diff > 1e-3) {
-        std::cerr << "[SAFETY] PC-FK mismatch > 1 mm vs controller pose! "
-                  << "Check robot model (--model i10 / i10s / i5) or calibrated DH parameters.\n";
-        return 1;
-    }
+              << aubo_local::positionError(p_local.pos, position.measured.pos) << " m\n";
 
     aubo_local::Pose target_pose = p_local;
     target_pose.pos.z += 0.03;  // +30 mm Z offset
@@ -455,18 +451,6 @@ int runLiveController(
               << std::setprecision(2) << ik_res.pos_err << " m)\n";
     printJoints("Target joint cmd:", ik_res.joints);
 
-    const auto verify_simulated_pose = [&ctrl](const char* phase, const aubo_local::Pose& expected) {
-        aubo_local::JointArray measured_joints{};
-        aubo_local::Pose measured_pose{};
-        if (!ctrl.getCurrentJoints(measured_joints, &measured_pose)) {
-            return false;
-        }
-        const double error = aubo_local::positionError(measured_pose.pos, expected.pos);
-        std::cout << std::scientific << std::setprecision(3)
-                  << "Controller measured simulated " << phase << " error: " << error << " m\n";
-        return error <= 1e-3;
-    };
-
     if (use_tcp2can) {
         aubo_safety::PcSafetyGuard guard(spec);
         aubo_safety::WorkspaceBounds wb = guard.workspace();
@@ -486,54 +470,9 @@ int runLiveController(
                   << m_out.duration_s << " s), back=" << m_back.num_points << " pts ("
                   << m_back.duration_s << " s)\n";
 
-        if (execute_move && !ctrl.startup(real_robot, vel, acc, payload_kg)) {
-            return 1;
-        }
-
-        aubo_stream::Tcp2CanStreamer streamer;
-        aubo_stream::StreamConfig scfg;
-        scfg.dt = lim.dt;
-        // AuboPE's virtual controller does not answer the hardware diagnosis RPC.
-        scfg.poll_diagnosis = !require_simulator;
-        scfg.dry_run = !execute_move;
-        scfg.enter_reduced_mode = test_reduced;
-
-        aubo_stream::StreamReport rep_out{};
-        bool ok_all = streamer.streamTrajectory(ctrl, traj_out, guard, lim, scfg, rep_out);
-        std::cout << "Stream OUT: ok=" << (ok_all ? "true" : "false")
-                  << ", sent=" << rep_out.points_sent << "/" << rep_out.total_points
-                  << ", avg_tick=" << rep_out.avg_tick_ms << " ms"
-                  << ", max_tick=" << rep_out.max_tick_ms << " ms";
-        if (scfg.poll_diagnosis) {
-            std::cout << ", mac_buf=[" << rep_out.min_mac_buf << "," << rep_out.max_mac_buf << "]";
-        }
-        std::cout << "\n";
-        if (!ok_all) {
-            std::cerr << "Stream OUT halted: " << rep_out.halt_reason << "\n";
-        }
-        if (ok_all && execute_move && require_simulator) {
-            ok_all = verify_simulated_pose("target", target_pose);
-        }
-
-        if (ok_all) {
-            aubo_stream::StreamReport rep_back{};
-            ok_all = streamer.streamTrajectory(ctrl, traj_back, guard, lim, scfg, rep_back);
-            std::cout << std::fixed << std::setprecision(3)
-                      << "Stream BACK: ok=" << (ok_all ? "true" : "false")
-                      << ", sent=" << rep_back.points_sent << "/" << rep_back.total_points
-                      << ", avg_tick=" << rep_back.avg_tick_ms << " ms"
-                      << ", max_tick=" << rep_back.max_tick_ms << " ms\n";
-            if (!ok_all) {
-                std::cerr << "Stream BACK halted: " << rep_back.halt_reason << "\n";
-            }
-        }
-        if (ok_all && execute_move && require_simulator) {
-            ok_all = verify_simulated_pose("return", p_local);
-        }
-
-        if (execute_move) {
-            ctrl.shutdown();
-        } else {
+        const std::vector<aubo_motion::MotionPhase> phases{{"Stream OUT", traj_out}, {"Stream BACK", traj_back}};
+        const bool ok_all = aubo_motion::executeTcp2CanMotion(ctrl, phases, guard, lim, options);
+        if (!execute_move && ok_all) {
             std::cout << "Dry-run complete (no tcp2canbus stream sent; pass --move to execute).\n";
         }
         return ok_all ? 0 : 1;
@@ -551,11 +490,12 @@ int runLiveController(
 
     bool ok_back = true;
     if (execute_move) {
-        const bool reached = !require_simulator || verify_simulated_pose("target", target_pose);
+        const bool reached = !require_simulator || aubo_motion::verifyControllerPosition(ctrl, "JointMove target", ik_res.joints);
         std::cout << "Returning to initial pose via JointMove...\n";
         ok_back = ctrl.moveJoint(q_curr) &&
-                  (!require_simulator || verify_simulated_pose("return", p_local)) && reached;
-        ctrl.shutdown();
+                  (!require_simulator || aubo_motion::verifyControllerPosition(ctrl, "JointMove return", q_curr)) &&
+                  reached;
+        ok_back = ctrl.shutdown() && ok_back;
     } else {
         std::cout << "Dry-run complete (no rs_move_joint sent; pass --move to execute).\n";
     }
@@ -646,21 +586,15 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    const int exit_code =
-        ip.empty()
+    int exit_code = 1;
+    try {
+        exit_code = ip.empty()
             ? runOfflineVerification(ctrl, floor_z, jerk)
             : runLiveController(
                   ctrl, ip, port, username, password, real_robot, require_simulator, execute_move,
                   use_tcp2can, test_reduced, vel, acc, jerk, floor_z, payload_kg);
-
-#ifndef _WIN32
-    if (require_simulator) {
-        // The Linux SDK's receive thread can access a closed socket during logout.
-        std::cout.flush();
-        std::cerr.flush();
-        std::_Exit(exit_code);
+    } catch (const std::exception& e) {
+        std::cerr << "Controller execution failed: " << e.what() << '\n';
     }
-#endif
-    ctrl.uninitialize();
-    return exit_code;
+    return aubo_motion::finishControllerProcess(exit_code, require_simulator);
 }

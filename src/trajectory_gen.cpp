@@ -3,10 +3,55 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
+#include <string>
 
 namespace aubo_traj {
 
 namespace {
+
+bool positiveLimits(const aubo_local::JointArray& values) {
+    return std::all_of(values.begin(), values.end(), [](double value) {
+        return std::isfinite(value) && value > 0.0;
+    });
+}
+
+void requireMotionLimits(const MotionLimits& limits) {
+    if (!std::isfinite(limits.dt) || limits.dt <= 0.0 || !positiveLimits(limits.max_vel) ||
+        !positiveLimits(limits.max_acc) || !positiveLimits(limits.max_jerk)) {
+        throw std::invalid_argument("Motion limits and timestep must be finite and positive");
+    }
+}
+
+std::size_t sampleIntervals(double duration, double dt) {
+    const double count = std::ceil(duration / dt);
+    if (!std::isfinite(count) || count >= static_cast<double>(std::vector<aubo_local::JointArray>{}.max_size())) {
+        throw std::length_error("Trajectory has too many time samples");
+    }
+    return static_cast<std::size_t>(count);
+}
+
+bool withinMotionLimits(const std::vector<aubo_local::JointArray>& path, const MotionLimits& limits) {
+    aubo_local::JointArray prev_velocity{}, prev_acceleration{};
+    // Include the transition to rest at both ends when checking acceleration and jerk.
+    for (std::size_t step = 1; step <= path.size() + 1; ++step) {
+        const auto& previous = path[std::min(step - 1, path.size() - 1)];
+        const auto& current = path[std::min(step, path.size() - 1)];
+        for (std::size_t joint = 0; joint < current.size(); ++joint) {
+            const double velocity = (current[joint] - previous[joint]) / limits.dt;
+            const double acceleration = (velocity - prev_velocity[joint]) / limits.dt;
+            const double jerk = (acceleration - prev_acceleration[joint]) / limits.dt;
+            if (std::abs(velocity) > limits.max_vel[joint] + 1e-7 ||
+                std::abs(acceleration) > limits.max_acc[joint] + 1e-7 ||
+                std::abs(jerk) > limits.max_jerk[joint] + 1e-7) {
+                return false;
+            }
+            prev_velocity[joint] = velocity;
+            prev_acceleration[joint] = acceleration;
+        }
+    }
+    return true;
+}
 
 struct ScalarSCurve {
     double tj = 0.0;
@@ -128,6 +173,10 @@ MotionLimits makeMotionLimits(
     double acc_rad_s2,
     double jerk_rad_s3,
     double dt) {
+    if (!std::isfinite(vel_rad_s) || !std::isfinite(acc_rad_s2) || !std::isfinite(jerk_rad_s3) ||
+        !std::isfinite(dt)) {
+        throw std::invalid_argument("Motion limits and timestep must be finite");
+    }
     MotionLimits lim;
     lim.dt = dt;
     for (int i = 0; i < 6; ++i) {
@@ -158,7 +207,8 @@ std::vector<aubo_local::JointArray> generateSCurveTrajectory(
     const MotionLimits& limits,
     TrajectoryMetrics* metrics_out) {
     std::vector<aubo_local::JointArray> traj;
-    const double dt = (limits.dt > 0.0) ? limits.dt : 0.005;
+    requireMotionLimits(limits);
+    const double dt = limits.dt;
 
     aubo_local::JointArray dq{};
     double max_abs_dq = 0.0;
@@ -168,6 +218,9 @@ std::vector<aubo_local::JointArray> generateSCurveTrajectory(
 
     for (int i = 0; i < 6; ++i) {
         dq[i] = q_goal[i] - q_start[i];
+        if (!std::isfinite(dq[i])) {
+            throw std::invalid_argument("S-curve joint endpoints must be finite");
+        }
         const double ad = std::fabs(dq[i]);
         max_abs_dq = std::max(max_abs_dq, ad);
         if (ad > 1e-12) {
@@ -186,7 +239,7 @@ std::vector<aubo_local::JointArray> generateSCurveTrajectory(
     }
 
     const ScalarSCurve curve = ScalarSCurve::planUnit(v_s, a_s, j_s);
-    const size_t steps = static_cast<size_t>(std::ceil(curve.total_time / dt));
+    const std::size_t steps = sampleIntervals(curve.total_time, dt);
     traj.reserve(steps + 1);
     traj.push_back(q_start);
 
@@ -236,6 +289,72 @@ std::vector<aubo_local::JointArray> generateSCurveTrajectory(
     }
 
     return traj;
+}
+
+CartesianTrajectory generateCartesianTrajectory(
+    const aubo_local::JointArray& start, const aubo_local::RobotSpec& spec,
+    const MotionLimits& limits, const std::function<aubo_local::Pose(double)>& pose_at_progress) {
+    requireMotionLimits(limits);
+    const auto initial_pose = aubo_local::forwardKinematics(start, spec.dh);
+    if (!aubo_local::isValidPose(initial_pose)) {
+        throw std::invalid_argument("Cartesian path starts at an invalid pose");
+    }
+    constexpr double max_duration = 35.0;
+    for (double duration = 6.0;; duration = std::min(max_duration, duration * 1.5)) {
+        const auto steps = sampleIntervals(duration, limits.dt);
+        CartesianTrajectory path;
+        path.joints.reserve(steps + 1);
+        path.poses.reserve(steps + 1);
+        path.joints.push_back(start);
+        path.poses.push_back(initial_pose);
+        for (std::size_t step = 1; step <= steps; ++step) {
+            const double u = static_cast<double>(step) / static_cast<double>(steps);
+            const double progress = u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
+            const auto target = pose_at_progress(progress);
+            const auto ik = aubo_local::solveBestIK(target, path.joints.back(), spec);
+            if (!ik.ok) {
+                throw std::runtime_error("Cartesian IK failed at waypoint " + std::to_string(step));
+            }
+            path.joints.push_back(ik.joints);
+            path.poses.push_back(target);
+        }
+        if (withinMotionLimits(path.joints, limits)) {
+            return path;
+        }
+        if (duration == max_duration) {
+            break;
+        }
+    }
+    throw std::runtime_error("Cartesian path exceeds joint velocity, acceleration or jerk limits");
+}
+
+CartesianTrajectory verifyJointTrajectoryIK(
+    const std::vector<aubo_local::JointArray>& reference,
+    const aubo_local::RobotSpec& spec, double joint_tolerance) {
+    if (reference.empty() || !std::isfinite(joint_tolerance) || joint_tolerance < 0.0) {
+        throw std::invalid_argument("IK reference needs waypoints and a valid joint tolerance");
+    }
+    CartesianTrajectory path;
+    path.joints.reserve(reference.size());
+    path.poses.reserve(reference.size());
+    auto seed = reference.front();
+    for (std::size_t step = 0; step < reference.size(); ++step) {
+        const auto& joints = reference[step];
+        const auto target = aubo_local::forwardKinematics(joints, spec.dh);
+        const auto ik = aubo_local::solveBestIK(target, seed, spec);
+        if (!ik.ok) {
+            throw std::runtime_error("Reference IK failed at waypoint " + std::to_string(step));
+        }
+        for (std::size_t joint = 0; joint < joints.size(); ++joint) {
+            if (!(std::abs(ik.joints[joint] - joints[joint]) <= joint_tolerance)) {
+                throw std::runtime_error("IK branch departed from reference at waypoint " + std::to_string(step));
+            }
+        }
+        path.joints.push_back(ik.joints);
+        path.poses.push_back(target);
+        seed = ik.joints;
+    }
+    return path;
 }
 
 }  // namespace aubo_traj

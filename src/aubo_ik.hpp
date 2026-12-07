@@ -81,6 +81,8 @@ double radToDeg(double rad);
 
 Quat quatNormalize(const Quat& q);
 Quat rpyToQuat(double rx, double ry, double rz);
+bool isValidPose(const Pose& pose);
+double orientationErrorRad(const Quat& actual, const Quat& desired);
 
 Mat4 poseToMat4(const Pose& pose);
 Pose mat4ToPose(const Mat4& T);

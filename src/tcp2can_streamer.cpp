@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstring>
+#include <cmath>
 #include <iostream>
 #include <limits>
 #include <thread>
@@ -44,23 +44,17 @@ private:
 class EventCallbackGuard {
 public:
     EventCallbackGuard(AuboJointController& ctrl, RobotEventCallback cb, void* arg, bool enable)
-        : ctrl_(ctrl), enabled_(enable) {
-        if (enabled_) {
-            if (!ctrl_.setRobotEventCallback(cb, arg)) {
-                std::cerr << "[Tcp2Can] Warning: setRobotEventCallback failed\n";
-                enabled_ = false;
-            }
-        }
-    }
+        : ctrl_(ctrl), registered_(enable && ctrl_.setRobotEventCallback(cb, arg)) {}
     ~EventCallbackGuard() {
-        if (enabled_) {
-            ctrl_.setRobotEventCallback(nullptr, nullptr);
+        if (registered_ && !ctrl_.setRobotEventCallback(nullptr, nullptr)) {
+            std::cerr << "[Tcp2Can] Could not unregister robot event callback\n";
         }
     }
+    bool registered() const { return registered_; }
 
 private:
     AuboJointController& ctrl_;
-    bool enabled_;
+    bool registered_;
 };
 
 class ReducedModeGuard {
@@ -102,11 +96,18 @@ public:
         }
     }
     ~Tcp2CanModeGuard() {
-        if (active_) {
-            ctrl_.leaveTcp2CanbusMode();
+        if (!close()) {
+            std::cerr << "[Tcp2Can] Failed to leave tcp2canbus mode during cleanup\n";
         }
     }
     bool active() const { return active_; }
+    bool close() {
+        if (!active_) {
+            return true;
+        }
+        active_ = false;
+        return ctrl_.leaveTcp2CanbusMode();
+    }
 
 private:
     AuboJointController& ctrl_;
@@ -116,18 +117,18 @@ private:
 }  // namespace
 
 void Tcp2CanStreamer::resetHalt() {
-    halt_requested_.store(false);
-    halt_event_type_.store(-1);
     std::lock_guard<std::mutex> lock(reason_mutex_);
     halt_reason_.clear();
+    halt_event_type_.store(-1);
+    halt_requested_.store(false);
 }
 
 void Tcp2CanStreamer::latchHalt(const std::string& reason, int event_type) {
-    halt_requested_.store(true);
-    halt_event_type_.store(event_type);
     std::lock_guard<std::mutex> lock(reason_mutex_);
-    if (halt_reason_.empty()) {
+    if (!halt_requested_.load()) {
         halt_reason_ = reason;
+        halt_event_type_.store(event_type);
+        halt_requested_.store(true);
     }
 }
 
@@ -177,7 +178,12 @@ bool Tcp2CanStreamer::streamTrajectory(
         return false;
     }
 
-    const double dt = (cfg.dt > 0.0) ? cfg.dt : 0.005;
+    const double dt = cfg.dt;
+    if (!std::isfinite(dt) || dt <= 0.0) {
+        report.halted_by_safety = true;
+        report.halt_reason = "Invalid TCP2CAN control timestep";
+        return false;
+    }
 
     // 1. Pre-validate every point & step on the PC before touching the robot
     aubo_safety::SafetyCheckResult chk = guard.checkJoints(traj[0]);
@@ -211,6 +217,11 @@ bool Tcp2CanStreamer::streamTrajectory(
     TimerResolutionGuard timer_guard(1);
     EventCallbackGuard cb_guard(
         ctrl, &Tcp2CanStreamer::onRobotEvent, this, cfg.register_event_callback);
+    if (cfg.register_event_callback && !cb_guard.registered()) {
+        report.halted_by_safety = true;
+        report.halt_reason = "Could not register robot event callback";
+        return false;
+    }
     ReducedModeGuard reduced_guard(ctrl, cfg.enter_reduced_mode);
     if (cfg.enter_reduced_mode && !reduced_guard.entered()) {
         report.halted_by_safety = true;
@@ -254,19 +265,25 @@ bool Tcp2CanStreamer::streamTrajectory(
 
         // Periodic controller safety & diagnosis poll
         if ((static_cast<int>(k) % poll_div) == 0) {
-            aubo_robot_namespace::OrpeSafetyStatus safety_status;
-            if (ctrl.getRobotSafetyStatus(safety_status)) {
-                const aubo_safety::SafetyCheckResult s_chk =
-                    aubo_safety::checkOrpeSafetyStatus(safety_status);
-                if (!s_chk.ok) {
+            aubo_robot_namespace::OrpeSafetyStatus safety_status{};
+            if (!ctrl.getRobotSafetyStatus(safety_status)) {
+                report.halted_by_safety = true;
+                report.halt_reason = "Could not read controller safety status";
+                return false;
+            }
+            const auto safety_check = aubo_safety::checkOrpeSafetyStatus(safety_status);
+            if (!safety_check.ok) {
+                report.halted_by_safety = true;
+                report.halt_reason = safety_check.reason;
+                return false;
+            }
+            if (cfg.poll_diagnosis) {
+                aubo_robot_namespace::RobotDiagnosis diag{};
+                if (!ctrl.getDiagnosisInfo(diag)) {
                     report.halted_by_safety = true;
-                    report.halt_reason = s_chk.reason;
+                    report.halt_reason = "Could not read controller diagnosis";
                     return false;
                 }
-            }
-
-            aubo_robot_namespace::RobotDiagnosis diag;
-            if (cfg.poll_diagnosis && ctrl.getDiagnosisInfo(diag)) {
                 have_buf_sample = true;
                 min_buf = std::min(min_buf, diag.macTargetPosDataSize);
                 max_buf = std::max(max_buf, diag.macTargetPosDataSize);
@@ -310,6 +327,12 @@ bool Tcp2CanStreamer::streamTrajectory(
     if (halt_requested_.load()) {
         report.halted_by_safety = true;
         report.halt_reason = haltReason();
+        return false;
+    }
+
+    if (!can_guard.close()) {
+        report.halted_by_safety = true;
+        report.halt_reason = "Failed to leave tcp2canbus mode";
         return false;
     }
 

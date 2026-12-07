@@ -9,6 +9,15 @@ namespace aubo_local {
 
 namespace {
 
+double quaternionNorm(const Quat& q) {
+    return std::hypot(std::hypot(q.w, q.x), std::hypot(q.y, q.z));
+}
+
+bool isValidOrientation(const Quat& q) {
+    const double norm = quaternionNorm(q);
+    return std::isfinite(norm) && norm > 1e-12;
+}
+
 Mat4 matMul(const Mat4& A, const Mat4& B) {
     Mat4 C{};
     for (int i = 0; i < 4; ++i) {
@@ -173,11 +182,26 @@ double radToDeg(double rad) {
 }
 
 Quat quatNormalize(const Quat& q) {
-    const double n = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+    const double n = quaternionNorm(q);
     if (n < 1e-15) {
         return {1.0, 0.0, 0.0, 0.0};
     }
     return {q.w / n, q.x / n, q.y / n, q.z / n};
+}
+
+bool isValidPose(const Pose& pose) {
+    return std::isfinite(pose.pos.x) && std::isfinite(pose.pos.y) && std::isfinite(pose.pos.z) &&
+           isValidOrientation(pose.ori);
+}
+
+double orientationErrorRad(const Quat& actual, const Quat& desired) {
+    if (!isValidOrientation(actual) || !isValidOrientation(desired)) {
+        return std::numeric_limits<double>::infinity();
+    }
+    const auto a = quatNormalize(actual);
+    const auto b = quatNormalize(desired);
+    const double dot = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
+    return 2.0 * std::acos(std::min(1.0, std::abs(dot)));
 }
 
 Quat rpyToQuat(double rx, double ry, double rz) {
@@ -398,6 +422,10 @@ IkResult solveBestIK(
     const JointArray& q_current,
     const RobotSpec& spec,
     const std::array<double, 6>& weights) {
+    if (!isValidPose(target) || !std::all_of(q_current.begin(), q_current.end(),
+                                           [](double joint) { return std::isfinite(joint); })) {
+        return {};
+    }
     const auto t0 = std::chrono::steady_clock::now();
     const std::vector<JointArray> raw_sols = inverseKinematicsAll(target, spec.dh, q_current[5]);
     const Mat4 T_target = poseToMat4(target);

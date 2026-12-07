@@ -1,5 +1,6 @@
 #include "joint_controller.hpp"
 
+#include <cmath>
 #include <cstring>
 #include <iostream>
 
@@ -194,14 +195,14 @@ bool AuboJointController::startup(
         std::cerr << "[Controller] Cannot startup: not connected\n";
         return false;
     }
-    if (payload_kg < 0.0 || payload_kg > spec_.max_payload_kg + 1e-9) {
+    if (!std::isfinite(payload_kg) || payload_kg < 0.0 || payload_kg > spec_.max_payload_kg + 1e-9) {
         std::cerr << "[Controller] Invalid payload " << payload_kg
                   << " kg for " << spec_.name
                   << " (allowed 0.." << spec_.max_payload_kg << " kg)\n";
         return false;
     }
-    if (max_vel <= 0.0 || max_acc <= 0.0) {
-        std::cerr << "[Controller] Velocity and acceleration must be positive\n";
+    if (!std::isfinite(max_vel) || !std::isfinite(max_acc) || max_vel <= 0.0 || max_acc <= 0.0) {
+        std::cerr << "[Controller] Velocity and acceleration must be finite and positive\n";
         return false;
     }
     for (int i = 0; i < kArmDof; ++i) {
@@ -301,11 +302,11 @@ bool AuboJointController::shutdown() {
 #else
     const int ret = service_->robotServiceRobotShutdown();
 #endif
-    started_up_ = false;
     if (ret != kSdkSucc) {
         std::cerr << "[Controller] robot shutdown failed: " << ret << "\n";
         return false;
     }
+    started_up_ = false;
     return true;
 }
 
@@ -327,14 +328,27 @@ bool AuboJointController::getCurrentJoints(
         std::cerr << "[Controller] get current waypoint failed: " << ret << "\n";
         return false;
     }
+    aubo_local::JointArray measured_joints{};
     for (int i = 0; i < kArmDof; ++i) {
-        q_out[i] = wp.jointpos[i];
+        if (!std::isfinite(wp.jointpos[i])) {
+            std::cerr << "[Controller] Invalid measured joint J" << i + 1 << '\n';
+            return false;
+        }
+        measured_joints[i] = wp.jointpos[i];
     }
     if (pose_out != nullptr) {
-        pose_out->pos = {wp.cartPos.position.x, wp.cartPos.position.y, wp.cartPos.position.z};
-        pose_out->ori = aubo_local::quatNormalize(
-            {wp.orientation.w, wp.orientation.x, wp.orientation.y, wp.orientation.z});
+        aubo_local::Pose measured_pose{
+            {wp.cartPos.position.x, wp.cartPos.position.y, wp.cartPos.position.z},
+            {wp.orientation.w, wp.orientation.x, wp.orientation.y, wp.orientation.z},
+        };
+        if (!aubo_local::isValidPose(measured_pose)) {
+            std::cerr << "[Controller] Invalid measured waypoint pose\n";
+            return false;
+        }
+        measured_pose.ori = aubo_local::quatNormalize(measured_pose.ori);
+        *pose_out = measured_pose;
     }
+    q_out = measured_joints;
     return true;
 }
 
@@ -344,7 +358,7 @@ bool AuboJointController::moveJoint(const aubo_local::JointArray& target_q, bool
         return false;
     }
     for (int i = 0; i < kArmDof; ++i) {
-        if (target_q[i] < spec_.joint_limits.min_rad[i] - 1e-9 ||
+        if (!std::isfinite(target_q[i]) || target_q[i] < spec_.joint_limits.min_rad[i] - 1e-9 ||
             target_q[i] > spec_.joint_limits.max_rad[i] + 1e-9) {
             std::cerr << "[Controller] Joint " << (i + 1) << " out of " << spec_.name
                       << " limits: " << aubo_local::radToDeg(target_q[i]) << " deg\n";
@@ -490,6 +504,28 @@ bool AuboJointController::setRobotEventCallback(RobotEventCallback cb, void* arg
     return rs_setcallback_robot_event(rshd_, cb, arg) == kSdkSucc;
 #else
     return service_->robotServiceRegisterRobotEventInfoCallback(cb, arg) == kSdkSucc;
+#endif
+}
+
+bool AuboJointController::setWaypointCallback(RealTimeRoadPointCallback cb, void* arg) {
+    if (!connected_) {
+        return false;
+    }
+#ifdef _WIN32
+    return rs_setcallback_realtime_roadpoint(rshd_, cb, arg) == kSdkSucc;
+#else
+    return service_->robotServiceRegisterRealTimeRoadPointCallback(cb, arg) == kSdkSucc;
+#endif
+}
+
+bool AuboJointController::setWaypointPush(bool enabled) {
+    if (!connected_) {
+        return false;
+    }
+#ifdef _WIN32
+    return rs_enable_push_realtime_roadpoint(rshd_, enabled) == kSdkSucc;
+#else
+    return service_->robotServiceSetRealTimeRoadPointPush(enabled) == kSdkSucc;
 #endif
 }
 

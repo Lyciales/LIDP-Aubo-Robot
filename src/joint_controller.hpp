@@ -71,6 +71,8 @@ public:
 
     // Cross-platform SDK wrappers for TCP2CANBUS streaming & safety monitoring
     bool setRobotEventCallback(RobotEventCallback cb, void* arg);
+    bool setWaypointCallback(RealTimeRoadPointCallback cb, void* arg);
+    bool setWaypointPush(bool enabled);
     bool getRobotSafetyConfig(aubo_robot_namespace::RobotSafetyConfig& cfg) const;
     bool enterReduceMode();
     bool exitReduceMode();

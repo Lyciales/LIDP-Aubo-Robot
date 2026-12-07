@@ -2,6 +2,7 @@
 #define TRAJECTORY_GEN_HPP
 
 #include <cstddef>
+#include <functional>
 #include <vector>
 
 #include "aubo_ik.hpp"
@@ -23,6 +24,19 @@ struct TrajectoryMetrics {
     double peak_jerk = 0.0;
     double max_step_ratio = 0.0;
 };
+
+struct CartesianTrajectory {
+    std::vector<aubo_local::JointArray> joints;
+    std::vector<aubo_local::Pose> poses;
+};
+
+CartesianTrajectory generateCartesianTrajectory(
+    const aubo_local::JointArray& start, const aubo_local::RobotSpec& spec,
+    const MotionLimits& limits, const std::function<aubo_local::Pose(double)>& pose_at_progress);
+
+CartesianTrajectory verifyJointTrajectoryIK(
+    const std::vector<aubo_local::JointArray>& reference,
+    const aubo_local::RobotSpec& spec, double joint_tolerance);
 
 MotionLimits makeMotionLimits(
     const aubo_local::RobotSpec& spec,

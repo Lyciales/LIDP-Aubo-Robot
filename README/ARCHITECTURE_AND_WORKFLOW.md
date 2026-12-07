@@ -37,12 +37,12 @@ flowchart TD
 
 | Thành phần | File nguồn | Biểu tượng / Thành phần chính | Vai trò trong hệ thống |
 | :--- | :--- | :--- | :--- |
-| **CLI chính (`aubo_demo`)** | [main.cpp](../src/main.cpp) | `main()`, `runOfflineVerification()`, `runLiveController()` | Phân tích cờ CLI (`--model`, `--ip`, `--port`, `--user`, `--pass`, `--require-simulator`, `--real`, `--move`, `--tcp2can`, `--test-reduced`, `--vel`, `--acc`, `--jerk`, `--floor-z`, `--payload`), chạy benchmark offline hoặc điều khiển live. |
-| **CLI mô phỏng (`aubo_sim`)** | [sim_src/main.cpp](../src/sim_src/main.cpp), [scenarios.cpp](../src/sim_src/scenarios.cpp) | `runFaultChecks()`, `parseScenario()`, `planScenario()` | Chạy 5 kịch bản chuyển động (`spiral`, `helical_rot`, `singular`, `figure8`, `linear_rpy`) với `--offline`/`--dry-run`/live VM và 6 bài kiểm thử lỗi `fault_checks`. |
+| **CLI chính (`aubo_demo`)** | [main.cpp](../src/main.cpp) | `main()`, `runOfflineVerification()`, `runLiveController()` | Phân tích cờ CLI (`--model`, `--scenario`, `--offline`, `--ip`, `--port`, `--user`, `--pass`, `--require-simulator`, `--real`, `--move`, `--shutdown`, `--tcp2can`, `--test-reduced`, `--vel`, `--acc`, `--jerk`, `--floor-z`, `--payload`), chạy benchmark offline, điều khiển live (`±30 mm Z`, giới hạn nhảy khớp `<= 30°`) hoặc 5 kịch bản + `fault_checks`. |
+| **CLI & kịch bản (`aubo_sim`)** | [sim_src/main.cpp](../src/sim_src/main.cpp), [scenarios.cpp](../src/sim_src/scenarios.cpp) | `runFaultChecks()`, `parseScenario()`, `planScenario()`, `defaultTestInitPose()`, `selectSafePoseAnchor()` | Chạy 5 kịch bản chuyển động (`spiral`, `helical_rot`, `singular`, `figure8`, `linear_rpy`) với `--offline`/`--dry-run`/live và 6 bài kiểm thử lỗi `fault_checks` (dùng chung với `aubo_demo`). |
 | **Launcher mô phỏng** | `simulation/run-sim` *(local, ignored)* | `has_vm_route()`, `run_scenario()` | Cô lập mạng `vboxnet0` (`ip_forward == 0`), kiểm tra MAC VM (`cc:82:7f:52:ad:66`) & cổng `8899`, khóa `flock`, đặt timeout (`30 s` / `90 s`) và gọi `aubo_demo` / `aubo_sim`. |
-| **Điều phối & Xác minh** | [motion_execution.hpp](../src/motion_execution.hpp), [motion_execution.cpp](../src/motion_execution.cpp) | `readVerifiedControllerPosition()`, `executeTcp2CanMotion()`, `verifyControllerPosition()`, `WaypointRecorder`, `finishControllerProcess()` | Xác minh kết nối & chế độ simulator, đối chiếu FK ban đầu, preflight toàn bộ các chặng & bước nối, mở kết nối telemetry thứ 2 để đo sai số bám quỹ đạo (`<= 5 mm`, `<= 2°` trên đủ `10/10` phân đoạn) và sai số điểm dừng (`<= 1 mm`, `<= 0.1°`). |
+| **Điều phối & Xác minh** | [motion_execution.hpp](../src/motion_execution.hpp), [motion_execution.cpp](../src/motion_execution.cpp) | `readVerifiedControllerPosition()`, `executeTcp2CanMotion()`, `verifyControllerPosition()`, `WaypointRecorder`, `finishControllerProcess()` | Xác minh kết nối, chế độ simulator, FK ban đầu & giới hạn khớp `J2..J5` (`±174.8°`), preflight các chặng & bước nối, mở kết nối telemetry thứ 2 để đo sai số bám quỹ đạo (`<= 5 mm`, `<= 2°` trên đủ `10/10` phân đoạn) và sai số điểm dừng (`<= 1 mm`, `<= 0.1°`), mặc định giữ nguồn và chỉ tắt robot khi có `--shutdown`. |
 | **Động học trên PC** | [aubo_ik.hpp](../src/aubo_ik.hpp), [aubo_ik.cpp](../src/aubo_ik.cpp) | `robotSpec()`, `isValidPose()`, `orientationErrorRad()`, `forwardKinematics()`, `inverseKinematicsAll()`, `solveBestIK()` | Lưu thông số DH & giới hạn của `AUBO-i10` (mặc định), `AUBO-i10S`, `AUBO-i5`; kiểm tra pose hợp lệ, giải FK và tối đa 8 nghiệm IK dạng đóng trên PC. |
-| **Sinh quỹ đạo 200 Hz** | [trajectory_gen.hpp](../src/trajectory_gen.hpp), [trajectory_gen.cpp](../src/trajectory_gen.cpp) | `generateSCurveTrajectory()`, `clampJointStep()`, `generateCartesianTrajectory()`, `verifyJointTrajectoryIK()` | Sinh quỹ đạo khớp S-curve 7 đoạn `5 ms`, kẹp bước từng tick, lấy mẫu quỹ đạo Cartesian bậc 5 kèm tự động giãn thời lượng (`6..35 s`) theo giới hạn vel/acc/jerk, và kiểm tra tính liên tục nhánh IK. |
+| **Sinh quỹ đạo 200 Hz** | [trajectory_gen.hpp](../src/trajectory_gen.hpp), [trajectory_gen.cpp](../src/trajectory_gen.cpp) | `generateSCurveTrajectory()`, `clampJointStep()`, `generateCartesianTrajectory()`, `verifyJointTrajectoryIK()` | Sinh quỹ đạo khớp S-curve 7 đoạn `5 ms`, kẹp bước từng tick, lấy mẫu quỹ đạo Cartesian bậc 5 kèm tự động giãn thời lượng (`6..45 s`) theo giới hạn vel/acc/jerk, và kiểm tra tính liên tục nhánh IK. |
 | **Bảo vệ an toàn PC** | [safety_guard.hpp](../src/safety_guard.hpp), [safety_guard.cpp](../src/safety_guard.cpp) | `PcSafetyGuard`, `checkDiagnosis()`, `checkOrpeSafetyStatus()`, `isFatalRobotEvent()` | Kiểm tra giới hạn khớp, bước vận tốc, tường ảo/sàn/trụ chân đế, tự va chạm capsule 3D giữa các khâu, trạng thái ORPE, chẩn đoán controller và sự kiện lỗi nghiêm trọng. |
 | **Streaming TCP2CAN** | [tcp2can_streamer.hpp](../src/tcp2can_streamer.hpp), [tcp2can_streamer.cpp](../src/tcp2can_streamer.cpp) | `Tcp2CanStreamer`, `streamTrajectory()`, `onRobotEvent()` | Preflight toàn bộ quỹ đạo, stream chu kỳ `dt` (`5 ms`) fail-closed, đăng ký `RobotEventCallback`, poll `OrpeSafetyStatus` và `RobotDiagnosis` (khi bật), bảo đảm thoát `leaveTcp2CanbusMode()` sạch. |
 | **Wrapper SDK đa nền tảng** | [joint_controller.hpp](../src/joint_controller.hpp), [joint_controller.cpp](../src/joint_controller.cpp) | `AuboJointController`, `isSimulationMode()`, `setWaypointCallback()`, `setWaypointPush()`, `setWaypointToCanbus()` | Bọc thống nhất Linux `ServiceInterface` (`sdk/linux/lib/x64/libauborobotcontroller.so.2.0.16`) và Windows C API (`sdk/bin/libserviceinterface.dll`) cho kết nối, FK/IK, `JointMove`, `TCP2CANBUS`, safety và telemetry. |
@@ -66,20 +66,20 @@ flowchart TD
 
     CHKIP -->|"Không (Offline Mode)"| OFF_MODEL["ctrl.setSdkOfflineModel(spec.model)\nĐồng bộ DH nội bộ SDK qua dlsym / GetProcAddress"]
     OFF_MODEL --> OFF_BENCH["runOfflineVerification():\n1. 200 pose FK/IK vs SDK\n2. So sánh sdkInverseKinClosedForm()\n3. Mô phỏng 3 waypoint -> IK\n4. S-curve 200Hz + Safety Guard + Halt-Latch"]
-    OFF_BENCH --> FIN["finishControllerProcess(exit_code, require_simulator)"]
+    OFF_BENCH --> FIN["finishControllerProcess(exit_code, !ip.empty())"]
 
-    CHKIP -->|"Có (Live Mode)"| VERIFY["readVerifiedControllerPosition():\nconnect() -> kiểm tra isSimulationMode() nếu cần\n-> getCurrentJoints() -> kiểm tra PC-FK (<= 1 mm, <= 0.1°)"]
+    CHKIP -->|"Có (Live Mode)"| VERIFY["readVerifiedControllerPosition():\nconnect() -> kiểm tra isSimulationMode() nếu cần\n-> getCurrentJoints() -> kiểm tra PC-FK & giới hạn J2..J5 (±174.8°)"]
     VERIFY -->|"Thất bại"| FIN
-    VERIFY -->|"Đạt"| TARGET["Tính pose mục tiêu +30 mm Z\n(Nếu simulator ở tầm vươn tối đa không đạt +30 mm -> lùi -30 mm Z)"]
+    VERIFY -->|"Đạt"| TARGET["Tính pose mục tiêu +30 mm Z\n(Nếu vượt tầm với, chạm floor_z hoặc nhảy khớp > 30° -> thử -30 mm Z)"]
     TARGET --> MODE{"Chế độ --tcp2can?"}
 
     MODE -->|"Có (--tcp2can)"| PLAN2["Sinh S-curve 200Hz cho 2 chặng:\nStream OUT & Stream BACK"]
-    PLAN2 --> EXEC2["executeTcp2CanMotion(ctrl, phases, guard, lim, options)\n(Dry-run: chỉ preflight | --move: startup + stream + shutdown)"]
+    PLAN2 --> EXEC2["executeTcp2CanMotion(ctrl, phases, guard, lim, options)\n(Dry-run: chỉ preflight | --move: startup + stream + shutdown nếu có --shutdown)"]
     EXEC2 --> FIN
 
     MODE -->|"Không (JointMove)"| ISMOVE{"Có cờ --move?"}
     ISMOVE -->|"Không (Dry-run)"| DRY["In nghiệm IK mục tiêu, không di chuyển"] --> FIN
-    ISMOVE -->|"Có (--move)"| MOVE["ctrl.startup() -> moveJoint(target) -> verifyControllerPosition\n-> moveJoint(q_curr) -> verifyControllerPosition -> ctrl.shutdown()"]
+    ISMOVE -->|"Có (--move)"| MOVE["ctrl.startup() -> moveJoint(target) -> verifyControllerPosition\n-> moveJoint(q_curr) -> verifyControllerPosition -> (shutdown nếu --shutdown)"]
     MOVE --> FIN
 ```
 
@@ -97,14 +97,14 @@ flowchart TD
     DISPATCH -->|"check / move / check-200hz / tcp2can"| DEMO["Chạy build/aubo_demo --require-simulator\n--vel 0.1 --acc 0.2 (+ cờ tương ứng, timeout 30 s)"] --> END_OK
     DISPATCH -->|"spiral / helical_rot / singular / figure8 / linear_rpy"| SIM["runPlannedMotion() (timeout 90 s,\nvel=0.35, acc=0.6, jerk=3.0, simulator_only=true)"]
 
-    SIM --> READ["readVerifiedControllerPosition()\nXác nhận Simulation Robot & PC-FK (<= 1 mm, <= 0.1°)"]
-    READ --> PLAN["planScenario(scenario, q_curr, spec, limits)\nSinh Approach (S-curve), Path (Cartesian/Singular), Return (S-curve)"]
-    PLAN --> PRE["executeTcp2CanMotion():\n1. Preflight tất cả 3 chặng + bước nối chuyển chặng"]
+    SIM --> READ["readVerifiedControllerPosition()\nXác nhận Simulation Robot, PC-FK & giới hạn J2..J5 (±174.8°)"]
+    READ --> PLAN["planScenario(scenario, q_curr, spec, limits)\nSinh Path + Return (thêm Approach nếu |J3| < 15°)"]
+    PLAN --> PRE["executeTcp2CanMotion():\n1. Preflight các chặng + bước nối chuyển chặng"]
     PRE -->|"--dry-run"| END_OK
     PRE -->|"Live VM"| TEL["2. Mở kết nối SDK thứ 2 (WaypointRecorder)\nBật setWaypointPush(true) & startup()"]
     TEL --> STREAM["3. Stream Approach -> Path (thu telemetry) -> Return\nMỗi chặng kiểm tra verifyControllerPosition() (<= 1 mm, <= 0.1°)"]
     STREAM --> TRACK["4. reportTracking(): kiểm tra đủ 10/10 phân đoạn,\nmax_pos <= 5 mm, max_ori <= 2°"]
-    TRACK --> CLEAN["shutdown() -> finishControllerProcess()"] --> END_OK
+    TRACK --> CLEAN["(shutdown nếu --shutdown) -> finishControllerProcess()"] --> END_OK
 ```
 
 ---
@@ -113,14 +113,14 @@ flowchart TD
 
 ### Thông số Denavit-Hartenberg (DH) chuẩn của AUBO-i10 (Mặc định)
 
-| Khớp $i$ | $\theta_i$ (rad) | $d_i$ (m) | $a_i$ (m) | $\alpha_i$ (rad) | Giới hạn mặc định (SDK) | Vận tốc tối đa (SDK cap) |
+| Khớp $i$ | $\theta_i$ (rad) | $d_i$ (m) | $a_i$ (m) | $\alpha_i$ (rad) | Giới hạn PC-IK | Vận tốc tối đa (SDK cap) |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
-| **1** | $q_1$ | `0.1632` | `0.0000` | $+\pi/2$ | `±174.8°` (`±3.0508 rad`) | `178.0 °/s` |
+| **1** | $q_1$ | `0.1632` | `0.0000` | $+\pi/2$ | `Không giới hạn cứng` *(HW ±360°)* | `178.0 °/s` |
 | **2** | $q_2 + \pi/2$ | `0.0000` | `0.6470` | $\pi$ | `±174.8°` | `178.0 °/s` |
 | **3** | $q_3$ | `0.0000` | `0.6005` | $\pi$ | `±174.8°` | `180.0 °/s` *(HW 223°/s)* |
 | **4** | $q_4 - \pi/2$ | `0.2013` | `0.0000` | $-\pi/2$ | `±174.8°` | `178.0 °/s` |
 | **5** | $q_5$ | `0.1025` | `0.0000` | $+\pi/2$ | `±174.8°` | `180.0 °/s` *(HW 237°/s)* |
-| **6** | $q_6$ | `0.0940` | `0.0000` | $0$ | `±174.8°` | `180.0 °/s` *(HW 237°/s)* |
+| **6** | $q_6$ | `0.0940` | `0.0000` | $0$ | `Không giới hạn cứng` *(HW ±360°)* | `180.0 °/s` *(HW 237°/s)* |
 
 *(Tầm với `1.350 m`, tải trọng tối đa `10.0 kg`, gia tốc khớp tối đa theo SDK `180 °/s² = π rad/s²`, phần cứng hỗ trợ quay khớp `±360°` nếu mở khóa trên controller).*
 
@@ -170,7 +170,7 @@ flowchart TD
     S_IN(["Đầu vào: target, q_current, spec, weights"]) --> T0["Ghi mốc thời gian t0 = steady_clock::now()"]
     T0 --> ALL["Gọi inverseKinematicsAll(target, spec.dh, q_current[5])"]
     ALL --> LOOP["Duyệt từng nghiệm thô raw trong raw_sols"]
-    LOOP --> LIM["adjustToLimits() cho cả 6 khớp:\nThử {raw[i]-2pi, raw[i], raw[i]+2pi}\ntrong [min_rad, max_rad] gần q_current[i] nhất"]
+    LOOP --> LIM["adjustAngleToLimits() cho cả 6 khớp:\nChọn góc raw[i] + 2*k*pi gần q_current[i] nhất\n(J1, J6 không kẹp ±174.8°; J2..J5 kẹp ±174.8°)"]
     LIM --> LIM_OK{"Đủ 6 khớp trong giới hạn?"}
     LIM_OK -->|"Không"| LOOP
     LIM_OK -->|"Có"| FK_RES["Tính kiểm chứng FK:\nT_fk = forwardKinematicsMat(cand, spec.dh)\npe = positionError, re = rotationMatrixError"]
@@ -190,7 +190,7 @@ flowchart TD
 - **`generateCartesianTrajectory(start, spec, limits, pose_at_progress)`**:
   1. Lấy mẫu tiến độ $u \in [0, 1]$ theo đa thức bậc 5 minimum-jerk $s(u) = 10u^3 - 15u^4 + 6u^5$ (vận tốc và gia tốc đầu/cuối bằng 0).
   2. Giải `solveBestIK()` tại từng điểm bằng nghiệm liền trước làm mốc (`seed`) để bám cùng nhánh cấu hình.
-  3. Kiểm tra vận tốc, gia tốc và jerk của cả 6 khớp (`withinMotionLimits()`); nếu vượt ngưỡng, tự động tăng thời lượng từ `6.0 s` theo hệ số `1.5` tới tối đa `35.0 s`.
+  3. Kiểm tra vận tốc, gia tốc và jerk của cả 6 khớp (`withinMotionLimits()`); nếu vượt ngưỡng, tự động tăng thời lượng từ `6.0 s` theo hệ số `1.5` tới tối đa `45.0 s`.
 - **`verifyJointTrajectoryIK(reference, spec, joint_tolerance)`**: Chuyển từng waypoint khớp tham chiếu qua FK → `solveBestIK()` với mốc liền trước và xác nhận độ lệch từng khớp không vượt `joint_tolerance` (kịch bản `singular` dùng `1e-7 rad` khi đi qua điểm kỳ dị `J5 = 0°`).
 
 ---
@@ -205,11 +205,11 @@ Lớp `AuboJointController` cung cấp giao diện thống nhất cho cả **Lin
 flowchart TD
     C1["1. Khởi tạo SDK (PC)\nAuboJointController::initialize()\nLinux: ServiceInterface | Win: rs_initialize + rs_create_context"]
     C2["2. Kết nối TCP/IP :8899\nconnect(ip, 8899, user, pass)\n(Linux: robotServiceLogin | Win: rs_login)"]
-    C3["3. Xác nhận trạng thái & đọc khớp\nisConnected() + isSimulationMode() (nếu --require-simulator)\ngetCurrentJoints() -> (q_curr, p_sdk)"]
+    C3["3. Xác nhận trạng thái & đọc khớp\nisConnected() + isSimulationMode() (nếu --require-simulator)\ngetCurrentJoints() -> (q_curr, p_sdk) + kiểm tra J2..J5 (±174.8°)"]
     C4["4. Đối chiếu FK trên PC\naubo_local::forwardKinematics(q_curr, spec.dh)\nKiểm tra vị trí <= 1 mm (và hướng <= 0.1° ở simulator)"]
-    C5["5. Khởi động & nạp giới hạn\nstartup(real_robot, vel, acc, payload)\nSetWorkMode -> Startup (nếu --real) -> InitProfile + MaxVelc/MaxAcc"]
+    C5["5. Khởi động & nạp giới hạn\nstartup(real_robot, vel, acc, payload)\nSetWorkMode -> Nếu --real & chưa bật nguồn/chưa nhả phanh thì Startup\n(Nếu đã bật nguồn & nhả phanh -> bỏ qua Startup, chỉ cập nhật payload/collision)\n-> InitProfile + MaxVelc/MaxAcc"]
     C6["6. Thực thi chuyển động qua PC-IK\nJointMove: moveJoint(q*)\nhoặc TCP2CANBUS 200Hz: executeTcp2CanMotion() + WaypointRecorder"]
-    C7["7. Xác minh & Đóng phiên\nverifyControllerPosition() (<= 1 mm, <= 0.1°)\nshutdown() -> disconnect() -> finishControllerProcess()"]
+    C7["7. Xác minh & Đóng phiên\nverifyControllerPosition() (<= 1 mm, <= 0.1°)\n(shutdown nếu --shutdown) -> finishControllerProcess()"]
 
     C1 --> C2 --> C3 --> C4 --> C5 --> C6 --> C7
 ```
@@ -226,7 +226,7 @@ flowchart TD
     ST2 -->|"Không"| ST_FAIL
     ST2 -->|"Có"| ST3{"0 < vel <= max_joint_vel[i]\n0 < acc <= max_joint_acc[i]?"}
     ST3 -->|"Không"| ST_FAIL
-    ST3 -->|"Có"| ST4["Thiết lập WorkMode\nNếu real: startup robot (payload, collision_class)\nKhởi tạo profile & set global maxvelc/maxacc"]
+    ST3 -->|"Có"| ST4["Thiết lập WorkMode\nNếu real: bỏ qua Startup nếu đã power=1 & brake=0 (chỉ cập nhật payload/collision);\nngược lại gọi startup robot\nKhởi tạo profile & set global maxvelc/maxacc"]
     ST4 --> ST_OK(["Trả về true"])
 ```
 
@@ -240,7 +240,7 @@ flowchart TD
     MV2 -->|"Có"| MV3{"dry_run == true?"}
     MV3 -->|"Có"| MV_DRY(["Trả về true (không gửi xuống robot)"])
     MV3 -->|"Không"| MV4["Gọi moveJoint(ik.joints, blocking)"]
-    MV4 --> MV5{"Cả 6 khớp nằm trong\nspec_.joint_limits (±174.8°)?"}
+    MV4 --> MV5{"J2..J5 nằm trong\nspec_.joint_limits (±174.8°)?"}
     MV5 -->|"Không"| MV_FAIL
     MV5 -->|"Có"| MV6["Gửi JointMove qua SDK\n(Linux: robotServiceJointMove | Win: rs_move_joint)"]
     MV6 --> MV7{"Thành công?"}
@@ -260,13 +260,13 @@ flowchart TD
     T1 -->|"Vi phạm"| T_HALT
     T1 -->|"Đạt"| T2{"cfg.dry_run == true?"}
     T2 -->|"Có"| T_DRY(["Hoàn tất dry-run (không vào tcp2canbus)"])
-    T2 -->|"Không (Live)"| T3["Đăng ký setRobotEventCallback() (bắt buộc nếu bật, chỉ đọc POD)\nNếu enter_reduced_mode: enterReduceMode()\nVào enterTcp2CanbusMode()"]
-    T3 -->|"Lỗi đăng ký / vào mode"| T_HALT
+    T2 -->|"Không (Live)"| T3["Đăng ký setRobotEventCallback(), enterReduceMode(), enterTcp2CanbusMode()\nĐọc & in Initial OrpeSafetyStatus (ghi nhận baseline orpePause) + Initial RobotDiagnosis"]
+    T3 -->|"Lỗi đăng ký / đọc đầu / vào mode"| T_HALT
     T3 -->|"Thành công"| T4["Lặp từng điểm k với chu kỳ dt = 5 ms (200 Hz)"]
     T4 --> T5{"halt_requested_ == true\nhoặc guard.checkStep() lỗi?"}
     T5 -->|"Có"| T_STOP["Ngắt stream ngay -> RAII thoát tcp2canbus & reduce_mode"]
     T5 -->|"Không"| T6{"Đến chu kỳ kiểm tra\n(k mod 10 == 0)?"}
-    T6 -->|"Có"| T7["Đọc getRobotSafetyStatus() (bắt buộc thành công)\nNếu poll_diagnosis: đọc getDiagnosisInfo()\nKiểm tra checkOrpeSafetyStatus() & checkDiagnosis()"]
+    T6 -->|"Có"| T7["Đọc getRobotSafetyStatus() (bắt buộc thành công)\nNếu poll_diagnosis: đọc getDiagnosisInfo()\ncheckOrpeSafetyStatus(..., ignore_baseline_orpe_pause) & checkDiagnosis()"]
     T7 -->|"Đọc lỗi / Phát hiện sự cố"| T_STOP
     T7 -->|"An toàn"| T8["Gửi setWaypointToCanbus(traj[k])\n& sleep_until(next_tick)"]
     T6 -->|"Chưa"| T8
@@ -294,4 +294,4 @@ flowchart TD
 | `tcp2can_streamer` | `aubo_stream::Tcp2CanStreamer::streamTrajectory(...)` | Truyền waypoint 200 Hz fail-closed, giám sát callback sự kiện, trạng thái ORPE và `RobotDiagnosis`. |
 | `motion_execution` | `aubo_motion::executeTcp2CanMotion(...)`, `runPlannedMotion(...)` | Preflight nhiều chặng, mở kết nối telemetry riêng (`WaypointRecorder`), đo sai số bám đường & điểm dừng. |
 | `joint_controller` | `AuboJointController` (`setSdkOfflineModel`, `startup`, `moveJoint`, `setWaypointToCanbus`) | Wrapper đa nền tảng Linux (`ServiceInterface`) / Windows (`rs_*`) cho điều khiển, FK/IK và telemetry. |
-| `aubo_sim` | `aubo_sim::planScenario(...)`, `runFaultChecks()` | Tạo kế hoạch `Approach`/`Path`/`Return` cho 5 kịch bản mô phỏng và chạy 6 bài kiểm tra từ chối offline. |
+| `aubo_sim` | `aubo_sim::planScenario(...)`, `selectSafePoseAnchor()`, `runFaultChecks()` | Tạo kế hoạch `Path`/`Return` (thêm `Approach` tới `defaultTestInitPose()` khi `|J3| < 15°`) cho 5 kịch bản và chạy 6 bài kiểm tra từ chối offline. |

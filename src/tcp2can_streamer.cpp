@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <csignal>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <thread>
@@ -13,11 +16,56 @@
 #endif
 #include <windows.h>
 #include <mmsystem.h>
+#else
+#include <cerrno>
+#include <sys/prctl.h>
+#include <time.h>
 #endif
 
 namespace aubo_stream {
 
 namespace {
+
+volatile std::sig_atomic_t g_signal_halt = 0;
+
+void onStreamSignal(int) {
+    g_signal_halt = 1;
+}
+
+class SignalHaltGuard {
+public:
+    SignalHaltGuard() {
+        g_signal_halt = 0;
+        prev_int_ = std::signal(SIGINT, onStreamSignal);
+        prev_term_ = std::signal(SIGTERM, onStreamSignal);
+    }
+    ~SignalHaltGuard() {
+        std::signal(SIGINT, prev_int_ != SIG_ERR ? prev_int_ : SIG_DFL);
+        std::signal(SIGTERM, prev_term_ != SIG_ERR ? prev_term_ : SIG_DFL);
+    }
+
+private:
+    using SignalHandler = void (*)(int);
+    SignalHandler prev_int_ = SIG_DFL;
+    SignalHandler prev_term_ = SIG_DFL;
+};
+
+void sleepUntilMonotonic(const std::chrono::steady_clock::time_point& target) {
+#ifdef _WIN32
+    std::this_thread::sleep_until(target);
+#else
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        target.time_since_epoch()).count();
+    if (ns <= 0) {
+        return;
+    }
+    struct timespec ts;
+    ts.tv_sec = static_cast<time_t>(ns / 1000000000LL);
+    ts.tv_nsec = static_cast<long>(ns % 1000000000LL);
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {
+    }
+#endif
+}
 
 class TimerResolutionGuard {
 public:
@@ -26,6 +74,11 @@ public:
         active_ = (timeBeginPeriod(period_ms_) == TIMERR_NOERROR);
 #else
         (void)period_ms_;
+        const int prev = prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0);
+        if (prev > 0) {
+            prev_slack_ = static_cast<unsigned long>(prev);
+        }
+        active_ = (prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0) == 0);
 #endif
     }
     ~TimerResolutionGuard() {
@@ -33,11 +86,18 @@ public:
         if (active_) {
             timeEndPeriod(period_ms_);
         }
+#else
+        if (active_ && prev_slack_ > 0) {
+            prctl(PR_SET_TIMERSLACK, prev_slack_, 0, 0, 0);
+        }
 #endif
     }
 
 private:
     unsigned int period_ms_;
+#ifndef _WIN32
+    unsigned long prev_slack_ = 0;
+#endif
     bool active_ = false;
 };
 
@@ -91,9 +151,19 @@ public:
         int ret = 0;
         if (ctrl_.enterTcp2CanbusMode(&ret)) {
             active_ = true;
-        } else {
-            std::cerr << "[Tcp2Can] enterTcp2CanbusMode failed: " << ret << "\n";
+            return;
         }
+        if (ret == aubo_robot_namespace::ErrCode_ResponseReturnError) {
+            std::cerr << "[Tcp2Can] enterTcp2CanbusMode failed (" << ret
+                      << "); attempting leaveTcp2CanbusMode() to clear stale session...\n";
+            ctrl_.leaveTcp2CanbusMode();
+            sleepUntilMonotonic(std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
+            if (ctrl_.enterTcp2CanbusMode(&ret)) {
+                active_ = true;
+                return;
+            }
+        }
+        std::cerr << "[Tcp2Can] enterTcp2CanbusMode failed: " << ret << "\n";
     }
     ~Tcp2CanModeGuard() {
         if (!close()) {
@@ -112,6 +182,110 @@ public:
 private:
     AuboJointController& ctrl_;
     bool active_ = false;
+};
+
+class SafetyMonitorGuard {
+public:
+    SafetyMonitorGuard(
+        AuboJointController* monitor_ctrl,
+        bool poll_diagnosis,
+        bool ignore_baseline_orpe_pause,
+        bool remote_halt_active_low,
+        int poll_ms,
+        std::function<void(const std::string&)> on_fault)
+        : monitor_ctrl_(monitor_ctrl),
+          poll_diagnosis_(poll_diagnosis),
+          ignore_baseline_orpe_pause_(ignore_baseline_orpe_pause),
+          remote_halt_active_low_(remote_halt_active_low),
+          poll_interval_(std::chrono::milliseconds(std::max(20, poll_ms))),
+          on_fault_(std::move(on_fault)) {
+        if (monitor_ctrl_ != nullptr && monitor_ctrl_->isConnected()) {
+            running_ = true;
+            worker_ = std::thread(&SafetyMonitorGuard::run, this);
+        }
+    }
+
+    ~SafetyMonitorGuard() {
+        stop();
+    }
+
+    bool active() const { return running_; }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(cv_mutex_);
+            if (!running_ && !worker_.joinable()) {
+                return;
+            }
+            stop_requested_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+        running_ = false;
+    }
+
+    bool haveBufSample() const { return have_buf_sample_; }
+    uint16_t minMacBuf() const { return min_buf_; }
+    uint16_t maxMacBuf() const { return max_buf_; }
+
+private:
+    void run() {
+        std::unique_lock<std::mutex> lock(cv_mutex_);
+        while (!stop_requested_) {
+            if (cv_.wait_for(lock, poll_interval_, [this]() { return stop_requested_; })) {
+                break;
+            }
+            lock.unlock();
+
+            aubo_robot_namespace::OrpeSafetyStatus safety_status{};
+            if (!monitor_ctrl_->getRobotSafetyStatus(safety_status)) {
+                on_fault_("Could not read controller safety status");
+                return;
+            }
+            const auto safety_check =
+                aubo_safety::checkOrpeSafetyStatus(safety_status, ignore_baseline_orpe_pause_);
+            if (!safety_check.ok) {
+                on_fault_(safety_check.reason);
+                return;
+            }
+
+            if (poll_diagnosis_) {
+                aubo_robot_namespace::RobotDiagnosis diag{};
+                if (!monitor_ctrl_->getDiagnosisInfo(diag)) {
+                    on_fault_("Could not read controller diagnosis");
+                    return;
+                }
+                have_buf_sample_ = true;
+                min_buf_ = std::min(min_buf_, diag.macTargetPosDataSize);
+                max_buf_ = std::max(max_buf_, diag.macTargetPosDataSize);
+                const aubo_safety::SafetyCheckResult d_chk =
+                    aubo_safety::checkDiagnosis(diag, remote_halt_active_low_);
+                if (!d_chk.ok) {
+                    on_fault_(d_chk.reason);
+                    return;
+                }
+            }
+
+            lock.lock();
+        }
+    }
+
+    AuboJointController* monitor_ctrl_;
+    bool poll_diagnosis_;
+    bool ignore_baseline_orpe_pause_;
+    bool remote_halt_active_low_;
+    std::chrono::milliseconds poll_interval_;
+    std::function<void(const std::string&)> on_fault_;
+    std::mutex cv_mutex_;
+    std::condition_variable cv_;
+    std::thread worker_;
+    bool stop_requested_ = false;
+    bool running_ = false;
+    bool have_buf_sample_ = false;
+    uint16_t min_buf_ = std::numeric_limits<uint16_t>::max();
+    uint16_t max_buf_ = 0;
 };
 
 }  // namespace
@@ -168,7 +342,8 @@ bool Tcp2CanStreamer::streamTrajectory(
     const aubo_safety::PcSafetyGuard& guard,
     const aubo_traj::MotionLimits& limits,
     const StreamConfig& cfg,
-    StreamReport& report) {
+    StreamReport& report,
+    AuboJointController* monitor_ctrl) {
     report = StreamReport{};
     report.total_points = traj.size();
     resetHalt();
@@ -215,6 +390,7 @@ bool Tcp2CanStreamer::streamTrajectory(
     }
 
     TimerResolutionGuard timer_guard(1);
+    SignalHaltGuard sig_guard;
     EventCallbackGuard cb_guard(
         ctrl, &Tcp2CanStreamer::onRobotEvent, this, cfg.register_event_callback);
     if (cfg.register_event_callback && !cb_guard.registered()) {
@@ -235,25 +411,114 @@ bool Tcp2CanStreamer::streamTrajectory(
         return false;
     }
 
+    AuboJointController& status_ctrl =
+        (monitor_ctrl != nullptr && monitor_ctrl->isConnected()) ? *monitor_ctrl : ctrl;
+
+    aubo_robot_namespace::OrpeSafetyStatus init_safety{};
+    if (!status_ctrl.getRobotSafetyStatus(init_safety)) {
+        report.halted_by_safety = true;
+        report.halt_reason = "Could not read initial controller safety status";
+        return false;
+    }
+    std::cout << "[Safety] Initial OrpeSafetyStatus: pause="
+              << static_cast<int>(init_safety.orpePause)
+              << ", stop=" << static_cast<int>(init_safety.orpeStop)
+              << ", estop=" << static_cast<int>(init_safety.systemEmergencyStop)
+              << ", reduced_err=" << static_cast<int>(init_safety.reducedModeError)
+              << ", reset_succ=" << static_cast<int>(init_safety.safetyguardResetSucc)
+              << "\n";
+    const bool ignore_baseline_orpe_pause = (init_safety.orpePause != 0);
+    if (ignore_baseline_orpe_pause) {
+        std::cout << "[Safety] Note: controller reports baseline orpePause="
+                  << static_cast<int>(init_safety.orpePause)
+                  << " (idle/paused AUBOPE project); ignoring baseline orpePause while keeping"
+                  << " E-stop, orpeStop, reducedModeError, orpeError, RobotDiagnosis, and"
+                  << " RobotEventCallback active.\n";
+    }
+    const auto init_safety_chk =
+        aubo_safety::checkOrpeSafetyStatus(init_safety, ignore_baseline_orpe_pause);
+    if (!init_safety_chk.ok) {
+        report.halted_by_safety = true;
+        report.halt_reason = init_safety_chk.reason;
+        return false;
+    }
+
+    uint16_t min_buf = std::numeric_limits<uint16_t>::max();
+    uint16_t max_buf = 0;
+    bool have_buf_sample = false;
+    bool remote_halt_active_low = false;
+    if (cfg.poll_diagnosis) {
+        aubo_robot_namespace::RobotDiagnosis init_diag{};
+        if (!status_ctrl.getDiagnosisInfo(init_diag)) {
+            report.halted_by_safety = true;
+            report.halt_reason = "Could not read initial controller diagnosis";
+            return false;
+        }
+        std::cout << "[Safety] Initial RobotDiagnosis: power="
+                  << (init_diag.armPowerStatus ? 1 : 0)
+                  << ", brake=" << (init_diag.brakeStuats ? 1 : 0)
+                  << ", softEmg=" << (init_diag.softEmergency ? 1 : 0)
+                  << ", remEmg=" << (init_diag.remoteEmergency ? 1 : 0)
+                  << ", remHalt=" << (init_diag.remoteHalt ? 1 : 0)
+                  << ", col=" << (init_diag.robotCollision ? 1 : 0)
+                  << ", jCol=" << static_cast<int>(init_diag.jointCollisionDetect)
+                  << ", can=" << static_cast<int>(init_diag.armCanbusStatus)
+                  << ", encErr=" << (init_diag.encoderErrorStatus ? 1 : 0)
+                  << ", encLineErr=" << (init_diag.encoderLinesError ? 1 : 0)
+                  << ", jErr=" << (init_diag.jointErrorStatus ? 1 : 0)
+                  << ", singAlarm=" << (init_diag.singularityOverSpeedAlarm ? 1 : 0)
+                  << ", curAlarm=" << (init_diag.robotCurrentAlarm ? 1 : 0)
+                  << ", toolIoErr=" << static_cast<int>(init_diag.toolIoError)
+                  << ", macBuf=" << init_diag.macTargetPosDataSize
+                  << "/" << init_diag.macTargetPosBufferSize
+                  << ", macInt=" << static_cast<int>(init_diag.macDataInterruptWarning)
+                  << "\n";
+        remote_halt_active_low = init_diag.remoteHalt;
+        if (remote_halt_active_low) {
+            std::cout << "[Safety] Note: controller reports baseline remoteHalt=1"
+                      << " (normally-closed idle input); halting immediately if remoteHalt drops to 0.\n";
+        }
+        const auto init_diag_chk = aubo_safety::checkDiagnosis(init_diag, remote_halt_active_low);
+        if (!init_diag_chk.ok) {
+            report.halted_by_safety = true;
+            report.halt_reason = init_diag_chk.reason;
+            return false;
+        }
+        have_buf_sample = true;
+        min_buf = init_diag.macTargetPosDataSize;
+        max_buf = init_diag.macTargetPosDataSize;
+    }
+
+    SafetyMonitorGuard async_monitor(
+        monitor_ctrl,
+        cfg.poll_diagnosis,
+        ignore_baseline_orpe_pause,
+        remote_halt_active_low,
+        cfg.monitor_poll_ms,
+        [this](const std::string& reason) { latchHalt(reason, -1); });
+    const bool use_async_monitor = async_monitor.active();
+
     const auto tick_dur = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
         std::chrono::duration<double>(dt));
     auto next_tick = std::chrono::steady_clock::now();
     auto prev_tick = next_tick;
     double sum_tick_ms = 0.0;
-    uint16_t min_buf = std::numeric_limits<uint16_t>::max();
-    uint16_t max_buf = 0;
-    bool have_buf_sample = false;
+    size_t paced_ticks = 0;
 
     const int poll_div = std::max(1, cfg.status_poll_divider);
+    const size_t prefill = (traj.size() > 1) ? std::min(cfg.prebuffer_points, traj.size() - 1) : 0;
 
     for (size_t k = 0; k < traj.size(); ++k) {
+        if (g_signal_halt != 0) {
+            latchHalt("Interrupted by signal (Ctrl+C)", -1);
+        }
         if (halt_requested_.load()) {
             report.halted_by_safety = true;
             report.halt_reason = haltReason();
             return false;
         }
 
-        // Runtime PC safety re-check right before rs_set_waypoint_to_canbus
+        // Runtime PC safety re-check right before setWaypointToCanbus
         const aubo_safety::SafetyCheckResult step_chk =
             (k == 0) ? guard.checkJoints(traj[0])
                      : guard.checkStep(traj[k - 1], traj[k], dt, limits.max_vel);
@@ -263,15 +528,16 @@ bool Tcp2CanStreamer::streamTrajectory(
             return false;
         }
 
-        // Periodic controller safety & diagnosis poll
-        if ((static_cast<int>(k) % poll_div) == 0) {
+        // Fallback synchronous safety & diagnosis poll only when no background monitor connection exists
+        if (!use_async_monitor && (static_cast<int>(k) % poll_div) == 0) {
             aubo_robot_namespace::OrpeSafetyStatus safety_status{};
             if (!ctrl.getRobotSafetyStatus(safety_status)) {
                 report.halted_by_safety = true;
                 report.halt_reason = "Could not read controller safety status";
                 return false;
             }
-            const auto safety_check = aubo_safety::checkOrpeSafetyStatus(safety_status);
+            const auto safety_check =
+                aubo_safety::checkOrpeSafetyStatus(safety_status, ignore_baseline_orpe_pause);
             if (!safety_check.ok) {
                 report.halted_by_safety = true;
                 report.halt_reason = safety_check.reason;
@@ -287,7 +553,8 @@ bool Tcp2CanStreamer::streamTrajectory(
                 have_buf_sample = true;
                 min_buf = std::min(min_buf, diag.macTargetPosDataSize);
                 max_buf = std::max(max_buf, diag.macTargetPosDataSize);
-                const aubo_safety::SafetyCheckResult d_chk = aubo_safety::checkDiagnosis(diag);
+                const aubo_safety::SafetyCheckResult d_chk =
+                    aubo_safety::checkDiagnosis(diag, remote_halt_active_low);
                 if (!d_chk.ok) {
                     report.halted_by_safety = true;
                     report.halt_reason = d_chk.reason;
@@ -304,20 +571,57 @@ bool Tcp2CanStreamer::streamTrajectory(
         }
         report.points_sent = k + 1;
 
-        if (k + 1 < traj.size()) {
+        if (k < prefill) {
+            sleepUntilMonotonic(std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
+            if (k + 1 == prefill) {
+                next_tick = std::chrono::steady_clock::now();
+                prev_tick = next_tick;
+            }
+        } else if (k + 1 < traj.size()) {
             next_tick += tick_dur;
-            std::this_thread::sleep_until(next_tick);
+            const auto before_sleep = std::chrono::steady_clock::now();
+            if (before_sleep > next_tick + tick_dur * 2) {
+                next_tick = before_sleep + tick_dur;
+            }
+            sleepUntilMonotonic(next_tick);
             const auto now = std::chrono::steady_clock::now();
             const double elapsed_ms =
                 std::chrono::duration<double, std::milli>(now - prev_tick).count();
             prev_tick = now;
             sum_tick_ms += elapsed_ms;
+            ++paced_ticks;
             report.max_tick_ms = std::max(report.max_tick_ms, elapsed_ms);
         }
     }
 
-    if (traj.size() > 1) {
-        report.avg_tick_ms = sum_tick_ms / static_cast<double>(traj.size() - 1);
+    // Drain pre-buffered waypoints smoothly while still monitoring halt_requested_
+    if (prefill > 0) {
+        auto drain_tick = std::chrono::steady_clock::now();
+        for (size_t d = 0; d < prefill + 6; ++d) {
+            if (g_signal_halt != 0) {
+                latchHalt("Interrupted by signal (Ctrl+C)", -1);
+            }
+            if (halt_requested_.load()) {
+                report.halted_by_safety = true;
+                report.halt_reason = haltReason();
+                return false;
+            }
+            drain_tick += tick_dur;
+            sleepUntilMonotonic(drain_tick);
+        }
+    }
+
+    async_monitor.stop();
+    if (use_async_monitor && async_monitor.haveBufSample()) {
+        have_buf_sample = true;
+        min_buf = std::min(min_buf, async_monitor.minMacBuf());
+        max_buf = std::max(max_buf, async_monitor.maxMacBuf());
+    }
+
+    if (paced_ticks > 0) {
+        report.avg_tick_ms = sum_tick_ms / static_cast<double>(paced_ticks);
+    } else if (traj.size() > 1) {
+        report.avg_tick_ms = dt * 1000.0;
     }
     if (have_buf_sample) {
         report.min_mac_buf = min_buf;

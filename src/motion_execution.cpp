@@ -10,6 +10,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <utility>
 
 namespace aubo_motion {
@@ -176,6 +177,31 @@ bool readVerifiedControllerPosition(AuboJointController& ctrl, const RunOptions&
                   << " mm, orientation=" << error_deg << " deg. Check the robot model or calibration.\n";
         return false;
     }
+
+    const auto& limits = ctrl.spec().joint_limits;
+    std::ostringstream violations;
+    violations << std::fixed << std::setprecision(2);
+    int violation_count = 0;
+    for (std::size_t i = 0; i < position.joints.size(); ++i) {
+        if ((std::isfinite(limits.min_rad[i]) &&
+             position.joints[i] < limits.min_rad[i] - 1e-9) ||
+            (std::isfinite(limits.max_rad[i]) &&
+             position.joints[i] > limits.max_rad[i] + 1e-9)) {
+            if (violation_count > 0) {
+                violations << ", ";
+            }
+            violations << "J" << (i + 1) << "=" << aubo_local::radToDeg(position.joints[i])
+                       << " deg (allowed [" << aubo_local::radToDeg(limits.min_rad[i])
+                       << ", " << aubo_local::radToDeg(limits.max_rad[i]) << "] deg)";
+            ++violation_count;
+        }
+    }
+    if (violation_count > 0) {
+        std::cerr << "[SAFETY] Current robot joints exceed " << ctrl.spec().name
+                  << " SDK safe limits: " << violations.str()
+                  << ". Jog the robot inside limits on the Teach Pendant first to avoid IK branch flips.\n";
+        return false;
+    }
     return true;
 }
 
@@ -210,7 +236,8 @@ bool verifyControllerPosition(AuboJointController& ctrl, std::string_view phase,
 
 bool executeTcp2CanMotion(AuboJointController& ctrl, const std::vector<MotionPhase>& phases,
                           const aubo_safety::PcSafetyGuard& guard, const aubo_traj::MotionLimits& limits,
-                          const RunOptions& options, AuboJointController* telemetry) {
+                          const RunOptions& options, AuboJointController* telemetry,
+                          AuboJointController* safety_monitor) {
     if (phases.empty()) {
         std::cerr << "TCP2CAN motion has no phases\n";
         return false;
@@ -222,9 +249,11 @@ bool executeTcp2CanMotion(AuboJointController& ctrl, const std::vector<MotionPha
     config.poll_diagnosis = config.poll_diagnosis && !options.simulator_only;
     config.dry_run = true;
 
+    AuboJointController* active_monitor = nullptr;
     const auto stream = [&](const MotionPhase& phase) {
         aubo_stream::StreamReport report;
-        const bool ok = streamer.streamTrajectory(ctrl, phase.joints, guard, limits, config, report);
+        const bool ok = streamer.streamTrajectory(
+            ctrl, phase.joints, guard, limits, config, report, config.dry_run ? nullptr : active_monitor);
         if (!ok) {
             std::cerr << phase.label << (config.dry_run ? " preflight" : "") << " halted at "
                       << report.points_sent << '/' << phase.joints.size() << ": " << report.halt_reason << '\n';
@@ -283,8 +312,17 @@ bool executeTcp2CanMotion(AuboJointController& ctrl, const std::vector<MotionPha
             return false;
         }
     }
+    if (safety_monitor != nullptr) {
+        if (safety_monitor->isConnected() || connectController(*safety_monitor, options)) {
+            active_monitor = safety_monitor;
+        } else {
+            std::cerr << "[Tcp2Can] Warning: could not open separate safety monitor connection; using in-loop polling.\n";
+        }
+    }
     if (!ctrl.startup(options.real_robot, options.velocity, options.acceleration, options.payload_kg)) {
-        ctrl.shutdown();
+        if (options.shutdown_on_exit) {
+            ctrl.shutdown();
+        }
         return false;
     }
 
@@ -299,7 +337,9 @@ bool executeTcp2CanMotion(AuboJointController& ctrl, const std::vector<MotionPha
         const auto actual = capture ? recorder->stopCapture() : std::vector<Pose>{};
         if (!sent || (options.simulator_only &&
                       !verifyControllerPosition(ctrl, phase.label, phase.joints.back(), phase.reported_joint))) {
-            ctrl.shutdown();
+            if (options.shutdown_on_exit) {
+                ctrl.shutdown();
+            }
             return false;
         }
         if (capture) {
@@ -307,37 +347,68 @@ bool executeTcp2CanMotion(AuboJointController& ctrl, const std::vector<MotionPha
             tracking_ok = reportTracking(actual, *phase.tracking_reference, duration) && tracking_ok;
         }
     }
-    return ctrl.shutdown() && tracking_ok;
+    const bool shutdown_ok = !options.shutdown_on_exit || ctrl.shutdown();
+    return shutdown_ok && tracking_ok;
 }
 
 int runPlannedMotion(std::string_view name, const aubo_local::RobotSpec& spec,
                      const RunOptions& options, const MotionPlanner& plan_motion) {
     AuboJointController ctrl;
     AuboJointController telemetry;
+    AuboJointController safety_monitor;
     ctrl.setRobotSpec(spec);
 
     const auto run = [&]() {
         ControllerPosition position;
-        if (!options.ip.empty() && !readVerifiedControllerPosition(ctrl, options, position)) {
-            return 1;
+        if (!options.ip.empty()) {
+            if (!readVerifiedControllerPosition(ctrl, options, position)) {
+                return 1;
+            }
+            std::cout << std::fixed << std::setprecision(2) << "Start joints (deg): [";
+            for (std::size_t i = 0; i < position.joints.size(); ++i) {
+                std::cout << aubo_local::radToDeg(position.joints[i])
+                          << (i + 1 < position.joints.size() ? ", " : "");
+            }
+            std::cout << "]\n"
+                      << std::setprecision(5)
+                      << "Start pose: pos=(" << position.local.pos.x << ", "
+                      << position.local.pos.y << ", " << position.local.pos.z << ") ori=("
+                      << position.local.ori.w << ", " << position.local.ori.x << ", "
+                      << position.local.ori.y << ", " << position.local.ori.z << ")\n";
         }
         const auto limits = aubo_traj::makeMotionLimits(spec, options.velocity, options.acceleration,
                                                        options.jerk, options.stream.dt);
         const auto plan = plan_motion(position.joints, spec, limits);
-        const aubo_safety::PcSafetyGuard guard(spec);
+        aubo_safety::PcSafetyGuard guard(spec);
+        aubo_safety::WorkspaceBounds wb = guard.workspace();
+        wb.min_z = options.floor_z;
+        guard.setWorkspace(wb);
         const double duration = plan.path.joints.empty() ? 0.0 : (plan.path.joints.size() - 1) * limits.dt;
+        const std::size_t approach_pts = plan.approach.size() > 1 ? plan.approach.size() : 0;
+        const std::size_t return_pts = plan.return_path.size() > 1 ? plan.return_path.size() : 0;
         std::cout << std::fixed << std::setprecision(3) << "Scenario: " << name
-                  << ", TCP2CANBUS " << 1.0 / limits.dt << " Hz, path=" << plan.path.joints.size()
-                  << " points (" << duration << " s)\n";
-        const std::vector<MotionPhase> phases{
-            {"Approach", plan.approach},
-            {"Path", plan.path.joints, &plan.path.poses, plan.reported_joint},
-            {"Return", plan.return_path},
-        };
-        if (!executeTcp2CanMotion(ctrl, phases, guard, limits, options, &telemetry)) {
+                  << ", TCP2CANBUS " << 1.0 / limits.dt << " Hz"
+                  << ", approach=" << approach_pts
+                  << ", path=" << plan.path.joints.size() << " points (" << duration << " s)"
+                  << ", return=" << return_pts
+                  << " [vel=" << options.velocity
+                  << ", acc=" << options.acceleration
+                  << ", jerk=" << options.jerk
+                  << ", floor_z=" << options.floor_z << "]\n";
+        std::vector<MotionPhase> phases;
+        if (plan.approach.size() > 1) {
+            phases.push_back({"Approach", plan.approach});
+        }
+        phases.push_back({"Path", plan.path.joints, &plan.path.poses, plan.reported_joint});
+        if (plan.return_path.size() > 1) {
+            phases.push_back({"Return", plan.return_path});
+        }
+        if (!executeTcp2CanMotion(ctrl, phases, guard, limits, options, &telemetry, &safety_monitor)) {
             return 1;
         }
-        if (!options.stream.dry_run) {
+        if (options.stream.dry_run) {
+            std::cout << "Dry-run complete (no tcp2canbus stream sent; pass --move to execute).\n";
+        } else {
             std::cout << "PASS " << name << '\n';
         }
         return 0;
@@ -349,20 +420,23 @@ int runPlannedMotion(std::string_view name, const aubo_local::RobotSpec& spec,
     } catch (const std::exception& e) {
         std::cerr << "Trajectory execution failed: " << e.what() << '\n';
     }
-    return finishControllerProcess(result, options.simulator_only && !options.ip.empty());
+    if (!options.ip.empty() && options.shutdown_on_exit) {
+        ctrl.shutdown();
+    }
+    return finishControllerProcess(result, !options.ip.empty());
 }
 
-int finishControllerProcess(int result, bool simulator_session) {
+int finishControllerProcess(int result, bool controller_session) {
 #ifndef _WIN32
-    if (simulator_session) {
-        // Linux SDK receive threads can access a closed descriptor during logout.
-        // End this one-shot session after explicitly stopping motion and waypoint push.
+    if (controller_session) {
+        // Linux SDK receive threads can hit FD_SET(-1) / closed descriptors during logout.
+        // End this one-shot session after explicitly stopping motion and shutting down.
         std::cout.flush();
         std::cerr.flush();
         std::_Exit(result);
     }
 #else
-    (void)simulator_session;
+    (void)controller_session;
 #endif
     return result;
 }

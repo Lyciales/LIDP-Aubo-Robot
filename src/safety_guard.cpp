@@ -125,8 +125,10 @@ SafetyCheckResult PcSafetyGuard::checkJoints(const aubo_local::JointArray& q) co
             res.reason = "Non-finite joint value at J" + std::to_string(i + 1);
             return res;
         }
-        if (q[i] < spec_.joint_limits.min_rad[i] - 1e-9 ||
-            q[i] > spec_.joint_limits.max_rad[i] + 1e-9) {
+        if ((std::isfinite(spec_.joint_limits.min_rad[i]) &&
+             q[i] < spec_.joint_limits.min_rad[i] - 1e-9) ||
+            (std::isfinite(spec_.joint_limits.max_rad[i]) &&
+             q[i] > spec_.joint_limits.max_rad[i] + 1e-9)) {
             std::ostringstream oss;
             oss << "Joint J" << (i + 1) << "=" << aubo_local::radToDeg(q[i])
                 << " deg exceeds limit [" << aubo_local::radToDeg(spec_.joint_limits.min_rad[i])
@@ -232,14 +234,20 @@ SafetyCheckResult PcSafetyGuard::checkStep(
     return checkJoints(q_next);
 }
 
-SafetyCheckResult checkDiagnosis(const aubo_robot_namespace::RobotDiagnosis& diag) {
+SafetyCheckResult checkDiagnosis(
+    const aubo_robot_namespace::RobotDiagnosis& diag,
+    bool remote_halt_active_low) {
     if (diag.softEmergency) {
         return {false, "RobotDiagnosis: softEmergency active", 0.0};
     }
     if (diag.remoteEmergency) {
         return {false, "RobotDiagnosis: remoteEmergency active", 0.0};
     }
-    if (diag.remoteHalt) {
+    if (remote_halt_active_low) {
+        if (!diag.remoteHalt) {
+            return {false, "RobotDiagnosis: remoteHalt triggered (active-low 1->0)", 0.0};
+        }
+    } else if (diag.remoteHalt) {
         return {false, "RobotDiagnosis: remoteHalt active", 0.0};
     }
     if (diag.robotCollision) {
@@ -282,18 +290,28 @@ SafetyCheckResult checkDiagnosis(const aubo_robot_namespace::RobotDiagnosis& dia
     return {true, "", 0.0};
 }
 
-SafetyCheckResult checkOrpeSafetyStatus(const aubo_robot_namespace::OrpeSafetyStatus& status) {
+SafetyCheckResult checkOrpeSafetyStatus(
+    const aubo_robot_namespace::OrpeSafetyStatus& status,
+    bool ignore_orpe_pause) {
     if (status.systemEmergencyStop != 0) {
-        return {false, "OrpeSafetyStatus: systemEmergencyStop active", 0.0};
+        return {false, "OrpeSafetyStatus: systemEmergencyStop active (val=" +
+                           std::to_string(static_cast<int>(status.systemEmergencyStop)) + ")",
+                0.0};
     }
     if (status.reducedModeError != 0) {
-        return {false, "OrpeSafetyStatus: reducedModeError active", 0.0};
+        return {false, "OrpeSafetyStatus: reducedModeError active (val=" +
+                           std::to_string(static_cast<int>(status.reducedModeError)) + ")",
+                0.0};
     }
     if (status.orpeStop != 0) {
-        return {false, "OrpeSafetyStatus: orpeStop active", 0.0};
+        return {false, "OrpeSafetyStatus: orpeStop active (val=" +
+                           std::to_string(static_cast<int>(status.orpeStop)) + ")",
+                0.0};
     }
-    if (status.orpePause != 0) {
-        return {false, "OrpeSafetyStatus: orpePause active", 0.0};
+    if (!ignore_orpe_pause && status.orpePause != 0) {
+        return {false, "OrpeSafetyStatus: orpePause active (val=" +
+                           std::to_string(static_cast<int>(status.orpePause)) + ")",
+                0.0};
     }
     for (size_t i = 0; i < sizeof(status.orpeError); ++i) {
         if (status.orpeError[i] != 0) {

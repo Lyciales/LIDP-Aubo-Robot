@@ -3,13 +3,10 @@
 #include "motion_execution.hpp"
 
 #include <iostream>
-#include <limits>
-#include <string>
 #include <string_view>
 
 namespace {
 
-using aubo_local::JointArray;
 using aubo_sim::Scenario;
 
 constexpr double kVelocity = 0.35;      // rad/s
@@ -43,62 +40,6 @@ Tham số cho các kịch bản chuyển động
   --offline   Kiểm tra quỹ đạo từ tư thế 6 khớp bằng 0, không cần bật VM.
 )";
 
-int runFaultChecks() {
-    using aubo_local::degToRad;
-    const auto spec = aubo_local::robotSpec(aubo_local::RobotModel::AUBO_I10);
-    const auto limits = aubo_traj::makeMotionLimits(spec, kVelocity, kAcceleration, kJerk);
-    const aubo_safety::PcSafetyGuard guard(spec);
-    const JointArray start{0.0, degToRad(-15.0), degToRad(90.0), degToRad(15.0), degToRad(75.0), 0.0};
-    auto target = aubo_local::forwardKinematics(start, spec.dh);
-    if (!aubo_local::solveBestIK(target, start, spec).ok || !guard.checkJoints(start).ok) {
-        std::cerr << "FAIL fault_checks: the reference pose must pass IK and safety checks\n";
-        return 1;
-    }
-
-    target.pos.x = spec.reach_m * 3.0;
-    const bool ik_rejected = !aubo_local::solveBestIK(target, start, spec).ok;
-    std::cout << (ik_rejected ? "PASS" : "FAIL") << " unreachable IK target at X=" << target.pos.x << " m\n";
-    target = aubo_local::forwardKinematics(start, spec.dh);
-    target.ori = {0.0, 0.0, 0.0, 0.0};
-    const bool bad_pose_rejected = !aubo_local::solveBestIK(target, start, spec).ok;
-    std::cout << (bad_pose_rejected ? "PASS" : "FAIL") << " invalid IK orientation\n";
-
-    AuboJointController ctrl;
-    aubo_stream::Tcp2CanStreamer streamer;
-    aubo_stream::StreamConfig config;
-    config.dt = limits.dt;
-    config.dry_run = true;
-    const auto expect_rejection = [&](const char* label, const std::vector<JointArray>& path,
-                                      bool by_safety, std::string_view expected_reason) {
-        aubo_stream::StreamReport report{};
-        const bool accepted = streamer.streamTrajectory(ctrl, path, guard, limits, config, report);
-        const bool rejected = !accepted && report.points_sent == 0 && report.halted_by_safety == by_safety &&
-                              report.halt_reason.find(expected_reason) != std::string::npos;
-        std::cout << (rejected ? "PASS " : "FAIL ") << label << ": " << report.halt_reason
-                  << " (sent=" << report.points_sent << ")\n";
-        return rejected;
-    };
-
-    JointArray out_of_range = start;
-    out_of_range[0] = spec.joint_limits.max_rad[0] + degToRad(1.0);
-    const bool limit_rejected = expect_rejection("joint limit", {out_of_range}, true, "exceeds limit");
-
-    JointArray too_fast = start;
-    too_fast[0] += 4.0 * limits.max_vel[0] * limits.dt;
-    const bool speed_rejected = expect_rejection("velocity limit", {start, too_fast}, true, "velocity step exceeded");
-
-    config.dt = std::numeric_limits<double>::quiet_NaN();
-    const bool timestep_rejected = expect_rejection("invalid timestep", {start}, true, "Invalid TCP2CAN control timestep");
-    config.dt = limits.dt;
-    config.dry_run = false;
-    const bool offline_rejected = expect_rejection("disconnected controller", {start}, false, "Controller not connected");
-    if (ik_rejected && bad_pose_rejected && limit_rejected && speed_rejected && timestep_rejected && offline_rejected) {
-        std::cout << "PASS fault_checks\n";
-        return 0;
-    }
-    return 1;
-}
-
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -113,7 +54,11 @@ int main(int argc, char* argv[]) {
     }
     if (command == "fault_checks") {
         if (argc == 2 || (argc == 3 && std::string_view(argv[2]) == "--offline")) {
-            return runFaultChecks();
+            return aubo_sim::runFaultChecks(
+                aubo_local::robotSpec(aubo_local::RobotModel::AUBO_I10),
+                kVelocity,
+                kAcceleration,
+                kJerk);
         }
         std::cerr << kOptions;
         return 2;

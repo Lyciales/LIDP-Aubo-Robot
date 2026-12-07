@@ -13,12 +13,12 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "HUONG-DAN-MO-PHONG.md",
+                "file": "README_AUBO.md",
                 "mode": "preview",
                 "source": false
               },
               "icon": "lucide-file",
-              "title": "HUONG-DAN-MO-PHONG"
+              "title": "README_AUBO"
             }
           }
         ]
@@ -83,8 +83,7 @@
       }
     ],
     "direction": "horizontal",
-    "width": 300,
-    "collapsed": true
+    "width": 300
   },
   "right": {
     "id": "7a6a8c6ef58b2850",
@@ -191,9 +190,11 @@
   },
   "active": "afba38444c7fdcd4",
   "lastOpenFiles": [
-    "verification.log.md",
-    "HUONG-DAN-MO-PHONG.md",
     "README.md",
-    "ARCHITECTURE_AND_WORKFLOW.md"
+    "README_AUBO.md",
+    "README copy.md",
+    "ARCHITECTURE_AND_WORKFLOW.md",
+    "HUONG-DAN-MO-PHONG.md",
+    "verification.log.md"
   ]
 }

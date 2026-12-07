@@ -22,6 +22,8 @@ struct StreamConfig {
     bool enter_reduced_mode = false;
     bool register_event_callback = true;
     bool poll_diagnosis = true;
+    size_t prebuffer_points = 8;   // 40 ms MAC buffer cushion at 200 Hz
+    int monitor_poll_ms = 100;     // background safety/diagnosis poll period (10 Hz)
 };
 
 struct StreamReport {
@@ -56,7 +58,8 @@ public:
         const aubo_safety::PcSafetyGuard& guard,
         const aubo_traj::MotionLimits& limits,
         const StreamConfig& cfg,
-        StreamReport& report);
+        StreamReport& report,
+        AuboJointController* monitor_ctrl = nullptr);
 
     static void onRobotEvent(const aubo_robot_namespace::RobotEventInfo* event_info, void* arg);
 

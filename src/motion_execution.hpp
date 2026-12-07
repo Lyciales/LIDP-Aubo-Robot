@@ -17,9 +17,11 @@ struct RunOptions {
     std::string password = "123456";
     bool simulator_only = false;
     bool real_robot = false;
+    bool shutdown_on_exit = false;
     double velocity = 0.5;
     double acceleration = 0.5;
     double jerk = 2.0;
+    double floor_z = 0.05;
     double payload_kg = 0.0;
     aubo_stream::StreamConfig stream;
 };
@@ -56,12 +58,13 @@ bool verifyControllerPosition(AuboJointController& ctrl, std::string_view phase,
 
 bool executeTcp2CanMotion(AuboJointController& ctrl, const std::vector<MotionPhase>& phases,
                           const aubo_safety::PcSafetyGuard& guard, const aubo_traj::MotionLimits& limits,
-                          const RunOptions& options, AuboJointController* telemetry = nullptr);
+                          const RunOptions& options, AuboJointController* telemetry = nullptr,
+                          AuboJointController* safety_monitor = nullptr);
 
 int runPlannedMotion(std::string_view name, const aubo_local::RobotSpec& spec,
                      const RunOptions& options, const MotionPlanner& plan_motion);
 
-int finishControllerProcess(int result, bool simulator_session);
+int finishControllerProcess(int result, bool controller_session);
 
 }  // namespace aubo_motion
 

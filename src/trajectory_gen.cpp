@@ -299,7 +299,7 @@ CartesianTrajectory generateCartesianTrajectory(
     if (!aubo_local::isValidPose(initial_pose)) {
         throw std::invalid_argument("Cartesian path starts at an invalid pose");
     }
-    constexpr double max_duration = 35.0;
+    constexpr double max_duration = 45.0;
     for (double duration = 6.0;; duration = std::min(max_duration, duration * 1.5)) {
         const auto steps = sampleIntervals(duration, limits.dt);
         CartesianTrajectory path;

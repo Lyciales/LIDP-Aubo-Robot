@@ -89,12 +89,10 @@ bool AuboJointController::initialize() {
 }
 
 void AuboJointController::uninitialize() {
-    if (started_up_) {
-        shutdown();
-    }
     if (connected_) {
         disconnect();
     }
+    started_up_ = false;
 #ifdef _WIN32
     if (has_context_) {
         rs_destory_context(rshd_);
@@ -237,20 +235,47 @@ bool AuboJointController::startup(
         aubo_robot_namespace::ToolDynamicsParam tool_dyn;
         std::memset(&tool_dyn, 0, sizeof(tool_dyn));
         tool_dyn.payload = payload_kg;
-        aubo_robot_namespace::ROBOT_SERVICE_STATE state =
-            aubo_robot_namespace::ROBOT_SERVICE_CLOSED;
+
+        aubo_robot_namespace::RobotDiagnosis diag{};
+        const bool diag_ok = getDiagnosisInfo(diag);
+        if (diag_ok && diag.armPowerStatus && !diag.brakeStuats) {
+            std::cout << "[Controller] Robot already powered on with brakes released; skipping robot startup.\n";
 #ifdef _WIN32
-        ret = rs_robot_startup(rshd_, &tool_dyn, collision_class, true, true, 1000, &state);
+            const int dyn_ret = rs_set_tool_dynamics_param(rshd_, &tool_dyn);
 #else
-        ret = service_->rootServiceRobotStartup(
-            tool_dyn, collision_class, true, true, 1000, state);
+            const int dyn_ret = service_->robotServiceSetToolDynamicsParam(tool_dyn);
 #endif
-        if (ret != kSdkSucc || state != aubo_robot_namespace::ROBOT_SERVICE_WORKING) {
-            std::cerr << "[Controller] robot startup failed: ret=" << ret
-                      << ", state=" << static_cast<int>(state) << "\n";
-            return false;
+            if (dyn_ret != kSdkSucc) {
+                std::cerr << "[Controller] Warning: set tool dynamics param failed: " << dyn_ret << "\n";
+                if (payload_kg > 1e-6) {
+                    return false;
+                }
+            }
+#ifdef _WIN32
+            const int col_ret = rs_set_collision_class(rshd_, collision_class);
+#else
+            const int col_ret = service_->robotServiceSetRobotCollisionClass(collision_class);
+#endif
+            if (col_ret != kSdkSucc) {
+                std::cerr << "[Controller] Warning: set collision class failed: " << col_ret << "\n";
+            }
+            started_up_ = true;
+        } else {
+            aubo_robot_namespace::ROBOT_SERVICE_STATE state =
+                aubo_robot_namespace::ROBOT_SERVICE_CLOSED;
+#ifdef _WIN32
+            ret = rs_robot_startup(rshd_, &tool_dyn, collision_class, true, true, 1000, &state);
+#else
+            ret = service_->rootServiceRobotStartup(
+                tool_dyn, collision_class, true, true, 1000, state);
+#endif
+            if (ret != kSdkSucc || state != aubo_robot_namespace::ROBOT_SERVICE_WORKING) {
+                std::cerr << "[Controller] robot startup failed: ret=" << ret
+                          << ", state=" << static_cast<int>(state) << "\n";
+                return false;
+            }
+            started_up_ = true;
         }
-        started_up_ = true;
     }
 
 #ifdef _WIN32
@@ -358,8 +383,11 @@ bool AuboJointController::moveJoint(const aubo_local::JointArray& target_q, bool
         return false;
     }
     for (int i = 0; i < kArmDof; ++i) {
-        if (!std::isfinite(target_q[i]) || target_q[i] < spec_.joint_limits.min_rad[i] - 1e-9 ||
-            target_q[i] > spec_.joint_limits.max_rad[i] + 1e-9) {
+        if (!std::isfinite(target_q[i]) ||
+            (std::isfinite(spec_.joint_limits.min_rad[i]) &&
+             target_q[i] < spec_.joint_limits.min_rad[i] - 1e-9) ||
+            (std::isfinite(spec_.joint_limits.max_rad[i]) &&
+             target_q[i] > spec_.joint_limits.max_rad[i] + 1e-9)) {
             std::cerr << "[Controller] Joint " << (i + 1) << " out of " << spec_.name
                       << " limits: " << aubo_local::radToDeg(target_q[i]) << " deg\n";
             return false;

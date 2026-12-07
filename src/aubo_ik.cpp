@@ -63,14 +63,33 @@ Mat4 dhTransform(double theta, double d, double a, double alpha) {
     }};
 }
 
-bool adjustToLimits(double angle, double min_v, double max_v, double q_ref, double& out) {
+}  // namespace
+
+bool adjustAngleToLimits(double angle, double min_v, double max_v, double q_ref, double& out) {
+    if (!std::isfinite(angle) || !std::isfinite(q_ref)) {
+        return false;
+    }
     const double two_pi = 2.0 * kPi;
-    std::array<double, 3> cands = {angle - two_pi, angle, angle + two_pi};
+    const double k_center = std::round((q_ref - angle) / two_pi);
+    if (!std::isfinite(min_v) && !std::isfinite(max_v)) {
+        out = angle + k_center * two_pi;
+        return std::isfinite(out);
+    }
+
+    const std::array<double, 4> ks = {k_center - 1.0, k_center, k_center + 1.0, 0.0};
     bool found = false;
     double best_dist = std::numeric_limits<double>::infinity();
-    for (double c : cands) {
-        if (c >= min_v - 1e-9 && c <= max_v + 1e-9) {
-            const double clamped = std::clamp(c, min_v, max_v);
+    for (double k : ks) {
+        const double c = angle + k * two_pi;
+        if ((!std::isfinite(min_v) || c >= min_v - 1e-9) &&
+            (!std::isfinite(max_v) || c <= max_v + 1e-9)) {
+            double clamped = c;
+            if (std::isfinite(min_v)) {
+                clamped = std::max(clamped, min_v);
+            }
+            if (std::isfinite(max_v)) {
+                clamped = std::min(clamped, max_v);
+            }
             const double dist = std::fabs(clamped - q_ref);
             if (!found || dist < best_dist) {
                 found = true;
@@ -82,15 +101,14 @@ bool adjustToLimits(double angle, double min_v, double max_v, double q_ref, doub
     return found;
 }
 
-}  // namespace
-
 JointLimits defaultJointLimits() {
-    // Matches libserviceinterface.dll internal IK cutoff (±3.050836 rad ≈ ±174.8°)
-    // and stays strictly within SDK's ±175° joint motion range.
+    // J1 and J6 are unbounded in PC IK so continuous base/wrist angles work without
+    // artificial ±174.8° cutoffs; J2..J5 stay within SDK's ±174.8° safe range.
     const double lim = degToRad(174.8);
+    const double inf = std::numeric_limits<double>::infinity();
     JointLimits jl;
-    jl.min_rad.fill(-lim);
-    jl.max_rad.fill(lim);
+    jl.min_rad = {-inf, -lim, -lim, -lim, -lim, -inf};
+    jl.max_rad = {+inf, +lim, +lim, +lim, +lim, +inf};
     return jl;
 }
 
@@ -437,7 +455,7 @@ IkResult solveBestIK(
         JointArray cand{};
         bool within_limits = true;
         for (int i = 0; i < 6; ++i) {
-            if (!adjustToLimits(
+            if (!adjustAngleToLimits(
                     raw[i],
                     spec.joint_limits.min_rad[i],
                     spec.joint_limits.max_rad[i],

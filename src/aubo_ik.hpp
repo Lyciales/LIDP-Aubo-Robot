@@ -78,6 +78,7 @@ RobotSpec robotSpec(RobotModel model = RobotModel::AUBO_I10);
 double wrapAngle(double rad);
 double degToRad(double deg);
 double radToDeg(double rad);
+bool adjustAngleToLimits(double angle, double min_v, double max_v, double q_ref, double& out);
 
 Quat quatNormalize(const Quat& q);
 Quat rpyToQuat(double rx, double ry, double rz);

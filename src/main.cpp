@@ -14,6 +14,7 @@
 #include "joint_controller.hpp"
 #include "motion_execution.hpp"
 #include "safety_guard.hpp"
+#include "sim_src/scenarios.hpp"
 #include "tcp2can_streamer.hpp"
 #include "trajectory_gen.hpp"
 
@@ -45,10 +46,10 @@ void printRobotSpec(const aubo_local::RobotSpec& spec) {
               << std::setprecision(3)
               << "  Reach/Load:  reach=" << spec.reach_m << " m, max_payload="
               << std::setprecision(1) << spec.max_payload_kg << " kg\n"
-              << "  Joint range: [" << std::setprecision(1)
-              << aubo_local::radToDeg(spec.joint_limits.min_rad[0]) << ", +"
-              << aubo_local::radToDeg(spec.joint_limits.max_rad[0]) << "] deg"
-              << " (SDK IK safe cutoff; HW ±360 deg)\n"
+              << "  Joint range: J1,J6=unbounded (HW/controller limits), J2..J5=["
+              << std::setprecision(1)
+              << aubo_local::radToDeg(spec.joint_limits.min_rad[1]) << ", +"
+              << aubo_local::radToDeg(spec.joint_limits.max_rad[1]) << "] deg\n"
               << "  Max vel (deg/s): [";
     for (int i = 0; i < 6; ++i) {
         std::cout << std::setprecision(1) << aubo_local::radToDeg(spec.max_joint_vel_rad_s[i])
@@ -77,6 +78,14 @@ void printPose(const char* label, const aubo_local::Pose& p) {
               << " pos=(" << p.pos.x << ", " << p.pos.y << ", " << p.pos.z << ")"
               << " ori=(" << p.ori.w << ", " << p.ori.x << ", " << p.ori.y << ", " << p.ori.z
               << ")\n";
+}
+
+double maxJointJumpDeg(const aubo_local::JointArray& q_a, const aubo_local::JointArray& q_b) {
+    double max_deg = 0.0;
+    for (int i = 0; i < 6; ++i) {
+        max_deg = std::max(max_deg, std::fabs(aubo_local::radToDeg(q_a[i] - q_b[i])));
+    }
+    return max_deg;
 }
 
 int runOfflineVerification(AuboJointController& ctrl, double floor_z, double jerk_limit) {
@@ -207,14 +216,15 @@ int runOfflineVerification(AuboJointController& ctrl, double floor_z, double jer
 
     std::cout << "=== [3/4] 3-Waypoint Cartesian -> PC IK -> rs_move_joint Simulation ("
               << spec.name << ") ===\n";
-    aubo_local::JointArray q_start = {
-        aubo_local::degToRad(0.0),
-        aubo_local::degToRad(-15.0),
-        aubo_local::degToRad(90.0),
-        aubo_local::degToRad(15.0),
-        aubo_local::degToRad(90.0),
-        aubo_local::degToRad(0.0),
-    };
+    aubo_local::JointArray q_start{};
+    {
+        const aubo_safety::PcSafetyGuard init_guard(spec);
+        if (!aubo_sim::selectSafePoseAnchor(
+                aubo_sim::defaultTestInitPose(), aubo_local::JointArray{}, spec, init_guard, q_start)) {
+            std::cerr << "Failed to solve safe anchor for test init pose (" << spec.name << ")\n";
+            return 1;
+        }
+    }
     aubo_local::JointArray q_prev = q_start;
     const aubo_local::Pose p_start = aubo_local::forwardKinematics(q_prev, spec.dh);
     printJoints("  Start q0:", q_prev);
@@ -302,10 +312,20 @@ int runOfflineVerification(AuboJointController& ctrl, double floor_z, double jer
         std::cout << "    Dry stream fail reason: " << srep.halt_reason << "\n";
     }
 
-    // Negative safety tests
+    // Negative safety tests & continuous J1/J6 wide-angle continuity check
     aubo_local::JointArray q_over_limit = q_start;
-    q_over_limit[0] = aubo_local::degToRad(176.0);
+    q_over_limit[1] = spec.joint_limits.max_rad[1] + aubo_local::degToRad(1.0);
     const auto r_jlim = guard.checkJoints(q_over_limit);
+
+    aubo_local::JointArray q_wide = q_start;
+    q_wide[0] -= 2.0 * aubo_local::kPi;
+    q_wide[5] += 2.0 * aubo_local::kPi;
+    const auto r_wide = guard.checkJoints(q_wide);
+    aubo_local::Pose wide_target = aubo_local::forwardKinematics(q_wide, spec.dh);
+    wide_target.pos.z += 0.03;
+    const auto ik_wide = aubo_local::solveBestIK(wide_target, q_wide, spec);
+    const bool wide_ok = r_wide.ok && ik_wide.ok && (ik_wide.pos_err < 1e-5) &&
+                         (maxJointJumpDeg(q_wide, ik_wide.joints) < 15.0);
 
     aubo_local::JointArray q_floor = q_start;
     q_floor[1] = aubo_local::degToRad(120.0);
@@ -329,8 +349,9 @@ int runOfflineVerification(AuboJointController& ctrl, double floor_z, double jer
     q_overspeed[0] += 0.05;  // 10 rad/s over 5 ms (> 0.5 rad/s limit)
     const auto r_speed = guard.checkStep(q_start, q_overspeed, lim.dt, lim.max_vel);
 
-    const bool neg_ok = (!r_jlim.ok) && (!r_floor.ok) && self_col_matched && (!r_speed.ok);
-    std::cout << "  Safety rejections: jlimit=" << (!r_jlim.ok ? "BLOCKED" : "MISS")
+    const bool neg_ok = (!r_jlim.ok) && wide_ok && (!r_floor.ok) && self_col_matched && (!r_speed.ok);
+    std::cout << "  Safety rejections: jlimit_J2=" << (!r_jlim.ok ? "BLOCKED" : "MISS")
+              << " | j1_j6_wide=" << (wide_ok ? "OK" : "FAIL")
               << " | floor=" << (!r_floor.ok ? "BLOCKED" : "MISS")
               << " | self_col=" << (self_col_matched ? "BLOCKED" : "MISS")
               << " | overspeed=" << (!r_speed.ok ? "BLOCKED" : "MISS") << "\n";
@@ -384,6 +405,7 @@ int runOfflineVerification(AuboJointController& ctrl, double floor_z, double jer
 
 int runLiveController(
     AuboJointController& ctrl,
+    AuboJointController* safety_monitor,
     const std::string& ip,
     int port,
     const std::string& username,
@@ -393,6 +415,7 @@ int runLiveController(
     bool execute_move,
     bool use_tcp2can,
     bool test_reduced,
+    bool shutdown_on_exit,
     double vel,
     double acc,
     double jerk,
@@ -411,6 +434,7 @@ int runLiveController(
     options.password = password;
     options.simulator_only = require_simulator;
     options.real_robot = real_robot;
+    options.shutdown_on_exit = shutdown_on_exit;
     options.velocity = vel;
     options.acceleration = acc;
     options.jerk = jerk;
@@ -430,25 +454,73 @@ int runLiveController(
     std::cout << "FK discrepancy vs controller: " << std::scientific << std::setprecision(3)
               << aubo_local::positionError(p_local.pos, position.measured.pos) << " m\n";
 
+    constexpr double kMaxZStepJointJumpDeg = 30.0;
+    struct ZCandidate {
+        double dz;
+        const char* label;
+    };
+    const std::array<ZCandidate, 2> candidates = {{
+        {+0.03, "Target pose (+30mm Z):"},
+        {-0.03, "Target pose (-30mm Z):"},
+    }};
+
     aubo_local::Pose target_pose = p_local;
-    target_pose.pos.z += 0.03;  // +30 mm Z offset
-    auto ik_res = aubo_local::solveBestIK(target_pose, q_curr, spec);
-    const char* target_label = "Target pose (+30mm Z):";
-    if (require_simulator && (!ik_res.ok || ik_res.pos_err > 1e-5)) {
-        // The simulator can boot at full extension, where +Z is out of reach.
-        target_pose.pos.z = p_local.pos.z - 0.03;
-        target_label = "Target pose (-30mm Z):";
-        ik_res = aubo_local::solveBestIK(target_pose, q_curr, spec);
+    aubo_local::IkResult ik_res{};
+    const char* target_label = candidates[0].label;
+    double chosen_jump_deg = 0.0;
+    bool candidate_ok = false;
+
+    aubo_local::Pose last_pose = p_local;
+    aubo_local::IkResult last_ik{};
+    const char* last_label = candidates[0].label;
+    double last_jump_deg = 0.0;
+    bool last_floor_ok = false;
+
+    for (const auto& cand : candidates) {
+        aubo_local::Pose cand_pose = p_local;
+        cand_pose.pos.z += cand.dz;
+        const aubo_local::IkResult cand_ik = aubo_local::solveBestIK(cand_pose, q_curr, spec);
+        const bool ik_valid = cand_ik.ok && cand_ik.pos_err <= 1e-5;
+        const bool floor_valid = cand_pose.pos.z >= floor_z - 1e-9;
+        const double jump_deg = ik_valid ? maxJointJumpDeg(q_curr, cand_ik.joints) : 0.0;
+
+        last_pose = cand_pose;
+        last_ik = cand_ik;
+        last_label = cand.label;
+        last_jump_deg = jump_deg;
+        last_floor_ok = floor_valid;
+
+        if (ik_valid && floor_valid && jump_deg <= kMaxZStepJointJumpDeg) {
+            target_pose = cand_pose;
+            ik_res = cand_ik;
+            target_label = cand.label;
+            chosen_jump_deg = jump_deg;
+            candidate_ok = true;
+            break;
+        }
     }
-    printPose(target_label, target_pose);
-    if (!ik_res.ok || ik_res.pos_err > 1e-5) {
-        std::cerr << "[Controller] Local PC IK failed to find a valid solution (ok="
-                  << ik_res.ok << ", pos_err=" << ik_res.pos_err << ")\n";
+
+    if (!candidate_ok) {
+        printPose(last_label, last_pose);
+        if (!last_ik.ok || last_ik.pos_err > 1e-5) {
+            std::cerr << "[Controller] Local PC IK failed to find a valid solution for +30mm/-30mm Z (ok="
+                      << last_ik.ok << ", pos_err=" << last_ik.pos_err << ")\n";
+        } else if (!last_floor_ok) {
+            std::cerr << "[SAFETY] Target Z=" << std::fixed << std::setprecision(4)
+                      << last_pose.pos.z << " m violates floor_z=" << floor_z << " m\n";
+        } else {
+            std::cerr << "[SAFETY] Refusing ±30mm Z move due to large IK branch jump: max_joint_delta="
+                      << std::fixed << std::setprecision(2) << last_jump_deg
+                      << " deg (limit=" << kMaxZStepJointJumpDeg << " deg)\n";
+        }
         return 1;
     }
+
+    printPose(target_label, target_pose);
     std::cout << "Local PC IK solved in " << std::fixed << std::setprecision(2)
               << ik_res.solve_time_us << " us (pos_err=" << std::scientific
-              << std::setprecision(2) << ik_res.pos_err << " m)\n";
+              << std::setprecision(2) << ik_res.pos_err << " m, max_joint_delta="
+              << std::fixed << std::setprecision(2) << chosen_jump_deg << " deg)\n";
     printJoints("Target joint cmd:", ik_res.joints);
 
     if (use_tcp2can) {
@@ -471,7 +543,8 @@ int runLiveController(
                   << m_back.duration_s << " s)\n";
 
         const std::vector<aubo_motion::MotionPhase> phases{{"Stream OUT", traj_out}, {"Stream BACK", traj_back}};
-        const bool ok_all = aubo_motion::executeTcp2CanMotion(ctrl, phases, guard, lim, options);
+        const bool ok_all = aubo_motion::executeTcp2CanMotion(
+            ctrl, phases, guard, lim, options, nullptr, safety_monitor);
         if (!execute_move && ok_all) {
             std::cout << "Dry-run complete (no tcp2canbus stream sent; pass --move to execute).\n";
         }
@@ -483,7 +556,9 @@ int runLiveController(
             return 1;
         }
         if (!ctrl.moveJoint(ik_res.joints)) {
-            ctrl.shutdown();
+            if (shutdown_on_exit) {
+                ctrl.shutdown();
+            }
             return 1;
         }
     }
@@ -495,7 +570,9 @@ int runLiveController(
         ok_back = ctrl.moveJoint(q_curr) &&
                   (!require_simulator || aubo_motion::verifyControllerPosition(ctrl, "JointMove return", q_curr)) &&
                   reached;
-        ok_back = ctrl.shutdown() && ok_back;
+        if (shutdown_on_exit) {
+            ok_back = ctrl.shutdown() && ok_back;
+        }
     } else {
         std::cout << "Dry-run complete (no rs_move_joint sent; pass --move to execute).\n";
     }
@@ -507,18 +584,24 @@ int runLiveController(
 
 int main(int argc, char* argv[]) {
     aubo_local::RobotModel model = aubo_local::RobotModel::AUBO_I10;
+    std::string scenario_name;
     std::string ip;
     int port = 8899;
     std::string username = "aubo";
     std::string password = "123456";
+    bool offline = false;
     bool real_robot = false;
     bool require_simulator = false;
     bool execute_move = false;
     bool use_tcp2can = false;
     bool test_reduced = false;
+    bool shutdown_on_exit = false;
     double vel = 0.5;
     double acc = 0.5;
     double jerk = 2.0;
+    bool vel_set = false;
+    bool acc_set = false;
+    bool jerk_set = false;
     double floor_z = 0.05;
     double payload_kg = 0.0;
 
@@ -530,6 +613,10 @@ int main(int argc, char* argv[]) {
                 std::cerr << "Unknown --model '" << m << "'. Valid: i10, i10s, i5\n";
                 return 1;
             }
+        } else if (arg == "--scenario" && i + 1 < argc) {
+            scenario_name = argv[++i];
+        } else if (arg == "--offline") {
+            offline = true;
         } else if (arg == "--ip" && i + 1 < argc) {
             ip = argv[++i];
         } else if (arg == "--port" && i + 1 < argc) {
@@ -548,12 +635,17 @@ int main(int argc, char* argv[]) {
             use_tcp2can = true;
         } else if (arg == "--test-reduced") {
             test_reduced = true;
+        } else if (arg == "--shutdown") {
+            shutdown_on_exit = true;
         } else if (arg == "--vel" && i + 1 < argc) {
             vel = std::atof(argv[++i]);
+            vel_set = true;
         } else if (arg == "--acc" && i + 1 < argc) {
             acc = std::atof(argv[++i]);
+            acc_set = true;
         } else if (arg == "--jerk" && i + 1 < argc) {
             jerk = std::atof(argv[++i]);
+            jerk_set = true;
         } else if (arg == "--floor-z" && i + 1 < argc) {
             floor_z = std::atof(argv[++i]);
         } else if (arg == "--payload" && i + 1 < argc) {
@@ -564,11 +656,21 @@ int main(int argc, char* argv[]) {
                       << "  " << prog << " [--model i10|i10s|i5] [--floor-z 0.05] [--jerk 2.0]\n"
                       << "      Run offline FK/IK, safety guard, and 200Hz S-curve verification\n"
                       << "  " << prog << " --ip <IP> [--port 8899] [--user aubo] [--pass 123456] [--model i10|i10s|i5]\n"
-                      << "                [--tcp2can] [--test-reduced] [--real | --require-simulator] [--move]\n"
-                      << "                [--vel 0.5] [--acc 0.5] [--jerk 2.0] [--floor-z 0.05] [--payload 0.0]\n";
+                      << "                [--tcp2can] [--test-reduced] [--real | --require-simulator] [--move] [--shutdown]\n"
+                      << "                [--vel 0.5] [--acc 0.5] [--jerk 2.0] [--floor-z 0.05] [--payload 0.0]\n"
+                      << "  " << prog << " --scenario <spiral|helical_rot|singular|figure8|linear_rpy|fault_checks>\n"
+                      << "                [--offline | --ip <IP> [--port 8899] [--user aubo] [--pass 123456]]\n"
+                      << "                [--model i10|i10s|i5] [--real | --require-simulator] [--move] [--shutdown]\n"
+                      << "                [--test-reduced] [--vel V] [--acc A] [--jerk J] [--floor-z 0.05] [--payload 0.0]\n"
+                      << "      Note: positional scenario name is also accepted (e.g. " << prog << " spiral --offline)\n";
             return 0;
-        } else if (arg[0] != '-' && ip.empty()) {
-            ip = arg;
+        } else if (arg[0] != '-') {
+            aubo_sim::Scenario tmp_sc{};
+            if (scenario_name.empty() && (arg == "fault_checks" || aubo_sim::parseScenario(arg, tmp_sc))) {
+                scenario_name = arg;
+            } else if (ip.empty()) {
+                ip = arg;
+            }
         }
     }
 
@@ -576,11 +678,72 @@ int main(int argc, char* argv[]) {
         std::cerr << "--require-simulator requires a controller IP and cannot be used with --real.\n";
         return 1;
     }
+    if (offline && (!ip.empty() || execute_move || real_robot || require_simulator)) {
+        std::cerr << "--offline cannot be combined with --ip, --move, --real, or --require-simulator.\n";
+        return 1;
+    }
 
     const aubo_local::RobotSpec spec = aubo_local::robotSpec(model);
     printRobotSpec(spec);
 
+    if (!scenario_name.empty()) {
+        if (scenario_name == "fault_checks") {
+            if (!ip.empty() || execute_move || real_robot || require_simulator) {
+                std::cerr << "fault_checks always runs offline and cannot be combined with --ip, --move, --real, or --require-simulator.\n";
+                return 1;
+            }
+            const double scen_vel = vel_set ? vel : 0.35;
+            const double scen_acc = acc_set ? acc : 0.60;
+            const double scen_jerk = jerk_set ? jerk : 3.00;
+            return aubo_sim::runFaultChecks(spec, scen_vel, scen_acc, scen_jerk);
+        }
+
+        aubo_sim::Scenario scenario{};
+        if (!aubo_sim::parseScenario(scenario_name, scenario)) {
+            std::cerr << "Unknown --scenario '" << scenario_name
+                      << "'. Valid: spiral, helical_rot, singular, figure8, linear_rpy, fault_checks\n";
+            return 1;
+        }
+        if (execute_move && ip.empty()) {
+            std::cerr << "--move requires --ip <IP>\n";
+            return 1;
+        }
+        if (real_robot && ip.empty()) {
+            std::cerr << "--real requires --ip <IP>\n";
+            return 1;
+        }
+
+        const double scen_vel = vel_set ? vel : (real_robot ? 0.25 : 0.35);
+        const double scen_acc = acc_set ? acc : (real_robot ? 0.50 : 0.60);
+        const double scen_jerk = jerk_set ? jerk : (real_robot ? 2.00 : 3.00);
+
+        aubo_motion::RunOptions options;
+        options.ip = ip;
+        options.port = port;
+        options.username = username;
+        options.password = password;
+        options.simulator_only = require_simulator;
+        options.real_robot = real_robot;
+        options.shutdown_on_exit = shutdown_on_exit;
+        options.velocity = scen_vel;
+        options.acceleration = scen_acc;
+        options.jerk = scen_jerk;
+        options.floor_z = floor_z;
+        options.payload_kg = payload_kg;
+        options.stream.dry_run = ip.empty() || !execute_move;
+        options.stream.enter_reduced_mode = test_reduced;
+
+        return aubo_motion::runPlannedMotion(
+            scenario_name,
+            spec,
+            options,
+            [scenario](const auto& initial, const auto& s, const auto& limits) {
+                return aubo_sim::planScenario(scenario, initial, s, limits);
+            });
+    }
+
     AuboJointController ctrl;
+    AuboJointController safety_monitor;
     ctrl.setRobotSpec(spec);
     if (!ctrl.initialize()) {
         return 1;
@@ -591,10 +754,13 @@ int main(int argc, char* argv[]) {
         exit_code = ip.empty()
             ? runOfflineVerification(ctrl, floor_z, jerk)
             : runLiveController(
-                  ctrl, ip, port, username, password, real_robot, require_simulator, execute_move,
-                  use_tcp2can, test_reduced, vel, acc, jerk, floor_z, payload_kg);
+                  ctrl, &safety_monitor, ip, port, username, password, real_robot, require_simulator,
+                  execute_move, use_tcp2can, test_reduced, shutdown_on_exit, vel, acc, jerk, floor_z, payload_kg);
     } catch (const std::exception& e) {
         std::cerr << "Controller execution failed: " << e.what() << '\n';
     }
-    return aubo_motion::finishControllerProcess(exit_code, require_simulator);
+    if (!ip.empty() && shutdown_on_exit) {
+        ctrl.shutdown();
+    }
+    return aubo_motion::finishControllerProcess(exit_code, !ip.empty());
 }

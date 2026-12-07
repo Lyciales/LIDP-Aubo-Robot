@@ -69,8 +69,12 @@ private:
     SelfCollisionConfig self_collision_;
 };
 
-SafetyCheckResult checkDiagnosis(const aubo_robot_namespace::RobotDiagnosis& diag);
-SafetyCheckResult checkOrpeSafetyStatus(const aubo_robot_namespace::OrpeSafetyStatus& status);
+SafetyCheckResult checkDiagnosis(
+    const aubo_robot_namespace::RobotDiagnosis& diag,
+    bool remote_halt_active_low = false);
+SafetyCheckResult checkOrpeSafetyStatus(
+    const aubo_robot_namespace::OrpeSafetyStatus& status,
+    bool ignore_orpe_pause = false);
 bool isFatalRobotEvent(aubo_robot_namespace::RobotEventType event_type, std::string& label_out);
 
 }  // namespace aubo_safety

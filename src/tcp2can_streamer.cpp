@@ -343,7 +343,9 @@ bool Tcp2CanStreamer::streamTrajectory(
     const aubo_traj::MotionLimits& limits,
     const StreamConfig& cfg,
     StreamReport& report,
-    AuboJointController* monitor_ctrl) {
+    AuboJointController* monitor_ctrl,
+    std::vector<SentWaypointSample>* sent_log,
+    const std::chrono::steady_clock::time_point* log_t0) {
     report = StreamReport{};
     report.total_points = traj.size();
     resetHalt();
@@ -377,6 +379,12 @@ bool Tcp2CanStreamer::streamTrajectory(
     }
 
     if (cfg.dry_run) {
+        if (sent_log != nullptr) {
+            const double t_base = sent_log->empty() ? 0.0 : (sent_log->back().time_s + dt);
+            for (size_t k = 0; k < traj.size(); ++k) {
+                sent_log->push_back({t_base + static_cast<double>(k) * dt, traj[k]});
+            }
+        }
         report.ok = true;
         report.points_sent = traj.size();
         report.avg_tick_ms = dt * 1000.0;
@@ -568,6 +576,14 @@ bool Tcp2CanStreamer::streamTrajectory(
             report.halted_by_safety = true;
             report.halt_reason = "setWaypointToCanbus failed: ret=" + std::to_string(ret);
             return false;
+        }
+        if (sent_log != nullptr) {
+            const double t_s = (log_t0 != nullptr)
+                                   ? std::chrono::duration<double>(
+                                         std::chrono::steady_clock::now() - *log_t0)
+                                         .count()
+                                   : (static_cast<double>(k) * dt);
+            sent_log->push_back({t_s, traj[k]});
         }
         report.points_sent = k + 1;
 

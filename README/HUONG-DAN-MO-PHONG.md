@@ -41,8 +41,8 @@ Chạy `./simulation/run-sim options` để xem tất cả lệnh và tham số.
 
 | Kịch bản | Chuyển động |
 | --- | --- |
-| `spiral` | Hai vòng xoắn ốc trong mặt phẳng XY. Bán kính tăng từ 15 lên 60 mm. Độ cao Z và hướng đầu công tác giữ cố định. |
-| `helical_rot` | Hai vòng xoắn ốc không gian bán kính 45 mm, cao tổng cộng 100 mm. Biên độ roll, pitch và yaw lần lượt là ±8°, ±10° và ±12° so với hướng đầu công tác lúc bắt đầu đường xoắn. |
+| `spiral` | Hai vòng xoắn ốc trong mặt phẳng XY. Đường kính mặc định `120 mm` (bán kính tăng từ `15` lên `60 mm`; chỉnh qua `--diameter <mm>`). Độ cao Z và hướng đầu công tác giữ cố định. |
+| `helical_rot` | Hai vòng xoắn ốc không gian đường kính mặc định `90 mm` (bán kính `45 mm`; chỉnh qua `--diameter <mm>`), cao tổng cộng `100 mm`. Biên độ roll, pitch và yaw lần lượt là `±8°`, `±10°` và `±12°` so với hướng đầu công tác lúc bắt đầu đường xoắn. |
 | `singular` | Tiến đến điểm kỳ dị cổ tay tại `J5 = 0°` từ góc `J5` hiện tại. Chương trình giải IK ở từng waypoint với nghiệm trước làm mốc, kiểm tra lệch khớp không vượt `1e-7 rad` (`verifyJointTrajectoryIK`), giữ tại điểm kỳ dị 0,5 giây và đọc lại góc J5 từ AuboPE. |
 | `figure8` | Bám một vòng hình số 8 rộng 80 mm, cao 50 mm trong mặt phẳng XY. Độ cao Z và hướng đầu công tác giữ cố định. |
 | `linear_rpy` | Bám đoạn thẳng dịch `(+70, -30, +50) mm` theo XYZ. Roll, pitch và yaw lần lượt thay đổi `(+12°, -8°, +15°)` so với hướng đầu công tác tại đầu đoạn. |
@@ -52,12 +52,13 @@ Cả 5 kịch bản trên đọc trực tiếp tư thế hiện tại của robo
 - Sai số bám quỹ đạo (`Path tracking`): vị trí `<= 5 mm`, hướng `<= 2°`.
 - Sai số tại điểm dừng cuối mỗi chặng (`Approach`, `Path`, `Return`): vị trí `<= 1 mm`, hướng `<= 0.1°`, sai số từng khớp `<= 0.1°`.
 
-Thêm `--dry-run` để lập và preflight quỹ đạo từ tư thế hiện tại của VM mà không di chuyển. Thêm `--offline` để kiểm tra từ tư thế 6 khớp bằng 0 mà không cần mở VM. Có thể gọi trực tiếp binary sau khi build `make sim`:
+Thêm `--dry-run` để lập và preflight quỹ đạo từ tư thế hiện tại của VM mà không di chuyển. Thêm `--offline` để kiểm tra từ tư thế 6 khớp bằng 0 mà không cần mở VM. Dùng `--diameter <mm>` để chỉnh đường kính cho `spiral` / `helical_rot`, và `--log-path [thư_mục_hoặc_tiền_tố]` để xuất 2 file CSV (`*_sent.csv` và `*_received.csv`, mỗi file 2 cột `execution_time_s,setpoint`). Có thể gọi trực tiếp binary sau khi build `make sim`:
 
 ```bash
-./build/aubo_sim spiral --offline
+./build/aubo_sim spiral --offline --diameter 160 --log-path logs/sim_spiral
 ./build/aubo_sim spiral 192.168.100.1 --dry-run
-./build/aubo_sim spiral 192.168.100.1
+./build/aubo_sim spiral 192.168.100.1 --diameter 140 --log-path logs/
+./simulation/run-sim helical_rot --diameter 120 --log-path logs/
 ```
 
 ### Kiểm tra lỗi offline

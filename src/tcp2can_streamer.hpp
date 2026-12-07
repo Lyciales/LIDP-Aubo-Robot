@@ -2,6 +2,7 @@
 #define TCP2CAN_STREAMER_HPP
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -38,6 +39,11 @@ struct StreamReport {
     std::string halt_reason;
 };
 
+struct SentWaypointSample {
+    double time_s = 0.0;
+    aubo_local::JointArray joints{};
+};
+
 class Tcp2CanStreamer {
 public:
     Tcp2CanStreamer() = default;
@@ -59,7 +65,9 @@ public:
         const aubo_traj::MotionLimits& limits,
         const StreamConfig& cfg,
         StreamReport& report,
-        AuboJointController* monitor_ctrl = nullptr);
+        AuboJointController* monitor_ctrl = nullptr,
+        std::vector<SentWaypointSample>* sent_log = nullptr,
+        const std::chrono::steady_clock::time_point* log_t0 = nullptr);
 
     static void onRobotEvent(const aubo_robot_namespace::RobotEventInfo* event_info, void* arg);
 

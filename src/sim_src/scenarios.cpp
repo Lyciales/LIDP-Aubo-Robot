@@ -27,7 +27,7 @@ Quat composeRotation(const Quat& base, const Quat& local) {
     });
 }
 
-Pose cartesianPose(Scenario scenario, const Pose& start, double progress) {
+Pose cartesianPose(Scenario scenario, const Pose& start, double progress, double diameter_mm) {
     Pose target = start;
     if (scenario == Scenario::figure8) {
         const double angle = 2.0 * aubo_local::kPi * progress;
@@ -48,8 +48,14 @@ Pose cartesianPose(Scenario scenario, const Pose& start, double progress) {
 
     const double angle = 4.0 * aubo_local::kPi * progress;
     const bool helix = scenario == Scenario::helical_rot;
-    const double initial_radius = helix ? 0.045 : 0.015;
-    const double radius = helix ? initial_radius : initial_radius + 0.045 * progress;
+    const double eff_diameter_mm =
+        (diameter_mm > 0.0) ? diameter_mm : defaultScenarioDiameterMm(scenario);
+    if (!std::isfinite(eff_diameter_mm) || eff_diameter_mm <= 0.0) {
+        throw std::invalid_argument("Scenario diameter_mm must be finite and positive");
+    }
+    const double max_radius = 0.5 * (eff_diameter_mm * 0.001);
+    const double initial_radius = helix ? max_radius : 0.25 * max_radius;
+    const double radius = helix ? max_radius : initial_radius + 0.75 * max_radius * progress;
     target.pos.x += radius * std::cos(angle) - initial_radius;
     target.pos.y += radius * std::sin(angle);
     if (helix) {
@@ -65,6 +71,17 @@ Pose cartesianPose(Scenario scenario, const Pose& start, double progress) {
 }
 
 }  // namespace
+
+double defaultScenarioDiameterMm(Scenario scenario) {
+    switch (scenario) {
+        case Scenario::spiral:
+            return 120.0;
+        case Scenario::helical_rot:
+            return 90.0;
+        default:
+            return 0.0;
+    }
+}
 
 aubo_local::Pose defaultTestInitPose() {
     return {
@@ -151,7 +168,8 @@ bool parseScenario(std::string_view name, Scenario& scenario) {
 }
 
 aubo_motion::MotionPlan planScenario(Scenario scenario, const JointArray& initial,
-                  const aubo_local::RobotSpec& spec, const aubo_traj::MotionLimits& limits) {
+                  const aubo_local::RobotSpec& spec, const aubo_traj::MotionLimits& limits,
+                  const ScenarioParams& params) {
     aubo_motion::MotionPlan plan;
     JointArray anchor = initial;
     const bool near_straight_elbow = std::fabs(initial[2]) < degToRad(15.0);
@@ -177,8 +195,11 @@ aubo_motion::MotionPlan planScenario(Scenario scenario, const JointArray& initia
         plan.reported_joint = kWristPitch;
     } else {
         const Pose start = aubo_local::forwardKinematics(anchor, spec.dh);
+        const double diameter_mm = params.diameter_mm;
         plan.path = aubo_traj::generateCartesianTrajectory(anchor, spec, limits,
-            [scenario, &start](double progress) { return cartesianPose(scenario, start, progress); });
+            [scenario, &start, diameter_mm](double progress) {
+                return cartesianPose(scenario, start, progress, diameter_mm);
+            });
     }
     plan.return_path = aubo_traj::generateSCurveTrajectory(plan.path.joints.back(), initial, limits);
     return plan;

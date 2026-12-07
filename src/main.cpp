@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -34,6 +35,19 @@ bool parseModel(const std::string& s, aubo_local::RobotModel& out) {
         return true;
     }
     return false;
+}
+
+bool parsePositiveDouble(const std::string& s, double& out) {
+    if (s.empty()) {
+        return false;
+    }
+    char* end = nullptr;
+    const double val = std::strtod(s.c_str(), &end);
+    if (end == s.c_str() || *end != '\0' || !std::isfinite(val) || val <= 0.0) {
+        return false;
+    }
+    out = val;
+    return true;
 }
 
 void printRobotSpec(const aubo_local::RobotSpec& spec) {
@@ -405,6 +419,7 @@ int runOfflineVerification(AuboJointController& ctrl, double floor_z, double jer
 
 int runLiveController(
     AuboJointController& ctrl,
+    AuboJointController* telemetry,
     AuboJointController* safety_monitor,
     const std::string& ip,
     int port,
@@ -420,7 +435,8 @@ int runLiveController(
     double acc,
     double jerk,
     double floor_z,
-    double payload_kg) {
+    double payload_kg,
+    const std::string& log_path) {
     const aubo_local::RobotSpec& spec = ctrl.spec();
     std::cout << "=== Live Controller Mode (" << spec.name << " @ " << ip << ":" << port
               << ", mode=" << (real_robot ? "REAL" : "SIMULATOR")
@@ -439,6 +455,8 @@ int runLiveController(
     options.acceleration = acc;
     options.jerk = jerk;
     options.payload_kg = payload_kg;
+    options.log_path = log_path;
+    options.log_name = use_tcp2can ? "tcp2can" : "move_joint";
     options.stream.dry_run = !execute_move;
     options.stream.enter_reduced_mode = test_reduced;
 
@@ -544,40 +562,76 @@ int runLiveController(
 
         const std::vector<aubo_motion::MotionPhase> phases{{"Stream OUT", traj_out}, {"Stream BACK", traj_back}};
         const bool ok_all = aubo_motion::executeTcp2CanMotion(
-            ctrl, phases, guard, lim, options, nullptr, safety_monitor);
+            ctrl, phases, guard, lim, options, telemetry, safety_monitor);
         if (!execute_move && ok_all) {
             std::cout << "Dry-run complete (no tcp2canbus stream sent; pass --move to execute).\n";
         }
         return ok_all ? 0 : 1;
     }
 
+    const bool log_enabled = !log_path.empty();
+    std::vector<aubo_motion::PathLogSample> sent_logs;
+    std::vector<aubo_motion::PathLogSample> recv_logs;
+    const auto elapsed_s = [](std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+    const auto capture_feedback = [&](std::chrono::steady_clock::time_point t0) {
+        if (!log_enabled) {
+            return;
+        }
+        aubo_local::JointArray q_fb{};
+        aubo_local::Pose p_fb{};
+        if (ctrl.getCurrentJoints(q_fb, &p_fb)) {
+            recv_logs.push_back({elapsed_s(t0), p_fb, q_fb});
+        }
+    };
+
     if (execute_move) {
         if (!ctrl.startup(real_robot, vel, acc, payload_kg)) {
             return 1;
         }
+        const auto t0 = std::chrono::steady_clock::now();
+        if (log_enabled) {
+            sent_logs.push_back({0.0, target_pose, ik_res.joints});
+        }
         if (!ctrl.moveJoint(ik_res.joints)) {
+            if (log_enabled) {
+                capture_feedback(t0);
+                aubo_motion::writePathLogs(log_path, "move_joint", sent_logs, recv_logs, true);
+            }
             if (shutdown_on_exit) {
                 ctrl.shutdown();
             }
             return 1;
         }
-    }
+        capture_feedback(t0);
 
-    bool ok_back = true;
-    if (execute_move) {
         const bool reached = !require_simulator || aubo_motion::verifyControllerPosition(ctrl, "JointMove target", ik_res.joints);
         std::cout << "Returning to initial pose via JointMove...\n";
-        ok_back = ctrl.moveJoint(q_curr) &&
-                  (!require_simulator || aubo_motion::verifyControllerPosition(ctrl, "JointMove return", q_curr)) &&
-                  reached;
+        if (log_enabled) {
+            sent_logs.push_back({elapsed_s(t0), p_local, q_curr});
+        }
+        const bool moved_back = ctrl.moveJoint(q_curr);
+        capture_feedback(t0);
+        bool ok_back = moved_back &&
+                       (!require_simulator || aubo_motion::verifyControllerPosition(ctrl, "JointMove return", q_curr)) &&
+                       reached;
+        if (log_enabled) {
+            ok_back = aubo_motion::writePathLogs(log_path, "move_joint", sent_logs, recv_logs, true) && ok_back;
+        }
         if (shutdown_on_exit) {
             ok_back = ctrl.shutdown() && ok_back;
         }
-    } else {
-        std::cout << "Dry-run complete (no rs_move_joint sent; pass --move to execute).\n";
+        return ok_back ? 0 : 1;
     }
 
-    return ok_back ? 0 : 1;
+    bool dry_ok = true;
+    if (log_enabled) {
+        sent_logs.push_back({0.0, target_pose, ik_res.joints});
+        dry_ok = aubo_motion::writePathLogs(log_path, "move_joint", sent_logs, recv_logs, false);
+    }
+    std::cout << "Dry-run complete (no rs_move_joint sent; pass --move to execute).\n";
+    return dry_ok ? 0 : 1;
 }
 
 }  // namespace
@@ -604,6 +658,9 @@ int main(int argc, char* argv[]) {
     bool jerk_set = false;
     double floor_z = 0.05;
     double payload_kg = 0.0;
+    double diameter_mm = 0.0;
+    bool diameter_set = false;
+    std::string log_path;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -650,6 +707,29 @@ int main(int argc, char* argv[]) {
             floor_z = std::atof(argv[++i]);
         } else if (arg == "--payload" && i + 1 < argc) {
             payload_kg = std::atof(argv[++i]);
+        } else if (arg == "--diameter" && i + 1 < argc) {
+            if (!parsePositiveDouble(argv[++i], diameter_mm)) {
+                std::cerr << "--diameter requires a positive number in mm\n";
+                return 1;
+            }
+            diameter_set = true;
+        } else if (arg.rfind("--diameter=", 0) == 0) {
+            if (!parsePositiveDouble(arg.substr(11), diameter_mm)) {
+                std::cerr << "--diameter requires a positive number in mm\n";
+                return 1;
+            }
+            diameter_set = true;
+        } else if (arg == "--log-path") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                log_path = argv[++i];
+            } else {
+                log_path = "logs/";
+            }
+        } else if (arg.rfind("--log-path=", 0) == 0) {
+            log_path = arg.substr(11);
+            if (log_path.empty()) {
+                log_path = "logs/";
+            }
         } else if (arg == "--help" || arg == "-h") {
             const char* prog = (argc > 0 && argv[0] != nullptr) ? argv[0] : "aubo_demo";
             std::cout << "Usage:\n"
@@ -657,11 +737,12 @@ int main(int argc, char* argv[]) {
                       << "      Run offline FK/IK, safety guard, and 200Hz S-curve verification\n"
                       << "  " << prog << " --ip <IP> [--port 8899] [--user aubo] [--pass 123456] [--model i10|i10s|i5]\n"
                       << "                [--tcp2can] [--test-reduced] [--real | --require-simulator] [--move] [--shutdown]\n"
-                      << "                [--vel 0.5] [--acc 0.5] [--jerk 2.0] [--floor-z 0.05] [--payload 0.0]\n"
+                      << "                [--log-path [dir_or_prefix]] [--vel 0.5] [--acc 0.5] [--jerk 2.0] [--floor-z 0.05] [--payload 0.0]\n"
                       << "  " << prog << " --scenario <spiral|helical_rot|singular|figure8|linear_rpy|fault_checks>\n"
                       << "                [--offline | --ip <IP> [--port 8899] [--user aubo] [--pass 123456]]\n"
                       << "                [--model i10|i10s|i5] [--real | --require-simulator] [--move] [--shutdown]\n"
-                      << "                [--test-reduced] [--vel V] [--acc A] [--jerk J] [--floor-z 0.05] [--payload 0.0]\n"
+                      << "                [--diameter <mm>] [--log-path [dir_or_prefix]] [--test-reduced]\n"
+                      << "                [--vel V] [--acc A] [--jerk J] [--floor-z 0.05] [--payload 0.0]\n"
                       << "      Note: positional scenario name is also accepted (e.g. " << prog << " spiral --offline)\n";
             return 0;
         } else if (arg[0] != '-') {
@@ -671,6 +752,9 @@ int main(int argc, char* argv[]) {
             } else if (ip.empty()) {
                 ip = arg;
             }
+        } else {
+            std::cerr << "Unknown or incomplete option: " << arg << '\n';
+            return 1;
         }
     }
 
@@ -682,6 +766,10 @@ int main(int argc, char* argv[]) {
         std::cerr << "--offline cannot be combined with --ip, --move, --real, or --require-simulator.\n";
         return 1;
     }
+    if (diameter_set && scenario_name.empty()) {
+        std::cerr << "--diameter is only supported with --scenario spiral or --scenario helical_rot.\n";
+        return 1;
+    }
 
     const aubo_local::RobotSpec spec = aubo_local::robotSpec(model);
     printRobotSpec(spec);
@@ -690,6 +778,10 @@ int main(int argc, char* argv[]) {
         if (scenario_name == "fault_checks") {
             if (!ip.empty() || execute_move || real_robot || require_simulator) {
                 std::cerr << "fault_checks always runs offline and cannot be combined with --ip, --move, --real, or --require-simulator.\n";
+                return 1;
+            }
+            if (diameter_set) {
+                std::cerr << "--diameter is only supported for spiral and helical_rot scenarios.\n";
                 return 1;
             }
             const double scen_vel = vel_set ? vel : 0.35;
@@ -704,6 +796,12 @@ int main(int argc, char* argv[]) {
                       << "'. Valid: spiral, helical_rot, singular, figure8, linear_rpy, fault_checks\n";
             return 1;
         }
+        if (diameter_set &&
+            scenario != aubo_sim::Scenario::spiral &&
+            scenario != aubo_sim::Scenario::helical_rot) {
+            std::cerr << "--diameter is only supported for spiral and helical_rot scenarios.\n";
+            return 1;
+        }
         if (execute_move && ip.empty()) {
             std::cerr << "--move requires --ip <IP>\n";
             return 1;
@@ -716,6 +814,13 @@ int main(int argc, char* argv[]) {
         const double scen_vel = vel_set ? vel : (real_robot ? 0.25 : 0.35);
         const double scen_acc = acc_set ? acc : (real_robot ? 0.50 : 0.60);
         const double scen_jerk = jerk_set ? jerk : (real_robot ? 2.00 : 3.00);
+        const aubo_sim::ScenarioParams scen_params{diameter_mm};
+        if (scenario == aubo_sim::Scenario::spiral || scenario == aubo_sim::Scenario::helical_rot) {
+            const double eff_d =
+                diameter_set ? diameter_mm : aubo_sim::defaultScenarioDiameterMm(scenario);
+            std::cout << "Scenario parameter: diameter=" << std::fixed << std::setprecision(1)
+                      << eff_d << " mm\n";
+        }
 
         aubo_motion::RunOptions options;
         options.ip = ip;
@@ -730,6 +835,8 @@ int main(int argc, char* argv[]) {
         options.jerk = scen_jerk;
         options.floor_z = floor_z;
         options.payload_kg = payload_kg;
+        options.log_path = log_path;
+        options.log_name = scenario_name;
         options.stream.dry_run = ip.empty() || !execute_move;
         options.stream.enter_reduced_mode = test_reduced;
 
@@ -737,12 +844,13 @@ int main(int argc, char* argv[]) {
             scenario_name,
             spec,
             options,
-            [scenario](const auto& initial, const auto& s, const auto& limits) {
-                return aubo_sim::planScenario(scenario, initial, s, limits);
+            [scenario, scen_params](const auto& initial, const auto& s, const auto& limits) {
+                return aubo_sim::planScenario(scenario, initial, s, limits, scen_params);
             });
     }
 
     AuboJointController ctrl;
+    AuboJointController telemetry;
     AuboJointController safety_monitor;
     ctrl.setRobotSpec(spec);
     if (!ctrl.initialize()) {
@@ -754,8 +862,9 @@ int main(int argc, char* argv[]) {
         exit_code = ip.empty()
             ? runOfflineVerification(ctrl, floor_z, jerk)
             : runLiveController(
-                  ctrl, &safety_monitor, ip, port, username, password, real_robot, require_simulator,
-                  execute_move, use_tcp2can, test_reduced, shutdown_on_exit, vel, acc, jerk, floor_z, payload_kg);
+                  ctrl, &telemetry, &safety_monitor, ip, port, username, password, real_robot,
+                  require_simulator, execute_move, use_tcp2can, test_reduced, shutdown_on_exit,
+                  vel, acc, jerk, floor_z, payload_kg, log_path);
     } catch (const std::exception& e) {
         std::cerr << "Controller execution failed: " << e.what() << '\n';
     }

@@ -23,8 +23,23 @@ struct RunOptions {
     double jerk = 2.0;
     double floor_z = 0.05;
     double payload_kg = 0.0;
+    std::string log_path;
+    std::string log_name;
     aubo_stream::StreamConfig stream;
 };
+
+struct PathLogSample {
+    double time_s = 0.0;
+    aubo_local::Pose pose{};
+    aubo_local::JointArray joints{};
+};
+
+bool writePathLogs(
+    const std::string& log_path,
+    std::string_view run_name,
+    const std::vector<PathLogSample>& sent_samples,
+    const std::vector<PathLogSample>& received_samples,
+    bool feedback_expected = true);
 
 struct ControllerPosition {
     aubo_local::JointArray joints{};

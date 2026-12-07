@@ -187,7 +187,9 @@ Xem chi tiết cấu hình mạng host-only, điều kiện `PASS` và xử lý 
 - **Mặc định là dry-run** (chỉ preflight quỹ đạo, **không** di chuyển robot trừ khi truyền đồng thời `--ip <IP>` và `--move`).
 - **Điểm xuất phát của cả 5 kịch bản**: đọc trực tiếp tư thế hiện tại của robot từ controller và bám quỹ đạo ngay tại đó (bỏ qua chặng `Approach`). Chỉ khi chạy `--offline` hoặc khi tay máy đang đứng thẳng gần kỳ dị khuỷu (`|J3| < 15°`), chương trình mới tự sinh chặng `Approach` về tư thế dự phòng `[-0.172358, 0.470342, 0.314201, -179.959503°, 0.864750°, -0.980523°]` qua `selectSafePoseAnchor()`.
 - Luồng thực thi: (`Approach` nếu `|J3| < 15°`) → `Path` (bám quỹ đạo 200 Hz qua `TCP2CANBUS`, riêng `singular` quét `J5` từ góc hiện tại về `0°`, đồng thời đo bám đường qua kênh telemetry tách biệt) → `Return` (quay về tư thế khớp ban đầu). Khi kết nối live (`--ip`), chương trình in `Start joints (deg)` và `Start pose` trước khi chạy.
-- Khi truyền `--real` mà không chỉ định `--vel`/`--acc`/`--jerk`, `aubo_demo` tự áp dụng giới hạn an toàn bảo thủ (`vel=0.25 rad/s`, `acc=0.50 rad/s²`, `jerk=2.00 rad/s³`). Sau khi chạy xong, chương trình mặc định giữ nguyên nguồn và nhả phanh để sẵn sàng cho lần chạy tiếp theo (chỉ tắt robot nếu truyền `--shutdown`). **Luôn chạy dry-run trước và dọn trống vùng làm việc quanh tay máy trước khi truyền `--move`.**
+- Khi truyền `--real` mà không chỉ định `--vel`/`--acc`/`--jerk`, `aubo_demo` tự áp dụng giới hạn an toàn bảo thủ (`vel=0.25 rad/s`, `acc=0.50 rad/s²`, `jerk=2.00 rad/s³`). Sau khi chạy xong, chương trình mặc định giữ nguyên nguồn và nhả phanh để sẵn sàng cho lần chạy tiếp theo (chỉ tắt robot nếu truyền `--shutdown`).
+- Tham số `--diameter <mm>` áp dụng cho `spiral` (mặc định `120 mm`) và `helical_rot` (mặc định `90 mm`).
+- Tham số `--log-path [thư_mục_hoặc_tiền_tố]` ghi 2 file CSV gồm `*_sent.csv` (setpoint gửi đi) và `*_received.csv` (setpoint phản hồi từ controller), mỗi file đúng 2 cột `execution_time_s,setpoint` (nếu không truyền giá trị sau `--log-path` sẽ lưu vào `logs/`). **Luôn chạy dry-run trước và dọn trống vùng làm việc quanh tay máy trước khi truyền `--move`.**
 
 ```bash
 # 1. Kiểm tra offline (không cần kết nối controller)
@@ -201,8 +203,8 @@ Xem chi tiết cấu hình mạng host-only, điều kiện `PASS` và xử lý 
 ./build/aubo_demo --scenario spiral --ip 192.168.100.1 --model i10 --require-simulator --move
 
 # 4. Chạy thử trên robot thật (mặc định dùng vel=0.25, acc=0.50, jerk=2.00; cầm sẵn E-Stop vật lý)
-./build/aubo_demo --scenario spiral      --ip 192.168.1.110 --model i10 --real --move --floor-z 0.15 --payload 0.0
-./build/aubo_demo --scenario helical_rot --ip 192.168.1.110 --model i10 --real --move --floor-z 0.15 --payload 0.0
+./build/aubo_demo --scenario spiral      --ip 192.168.1.110 --model i10 --real --move --floor-z 0.15 --payload 0.0 --diameter 160 --log-path logs/spiral_160
+./build/aubo_demo --scenario helical_rot --ip 192.168.1.110 --model i10 --real --move --floor-z 0.15 --payload 0.0 --diameter 120 --log-path logs/
 ./build/aubo_demo --scenario singular    --ip 192.168.1.110 --model i10 --real --move --floor-z 0.15 --payload 0.0
 ./build/aubo_demo --scenario figure8     --ip 192.168.1.110 --model i10 --real --move --floor-z 0.15 --payload 0.0
 ./build/aubo_demo --scenario linear_rpy  --ip 192.168.1.110 --model i10 --real --move --floor-z 0.15 --payload 0.0

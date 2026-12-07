@@ -2,15 +2,21 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <ctime>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <system_error>
 #include <utility>
 
 namespace aubo_motion {
@@ -60,28 +66,113 @@ public:
         return std::exchange(samples_, {});
     }
 
+    void startLogging(std::chrono::steady_clock::time_point t0, std::size_t max_log_samples) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        logged_samples_.clear();
+        logged_samples_.reserve(max_log_samples);
+        log_t0_ = t0;
+        logging_ = true;
+    }
+
+    std::vector<PathLogSample> stopLogging() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        logging_ = false;
+        return std::exchange(logged_samples_, {});
+    }
+
 private:
     static void onWaypoint(const aubo_robot_namespace::wayPoint_S* waypoint, void* arg) {
         if (!waypoint || !arg) {
             return;
         }
         auto& recorder = *static_cast<WaypointRecorder*>(arg);
+        const auto now = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lock(recorder.mutex_);
-        if (!recorder.capturing_ || recorder.samples_.size() == recorder.samples_.capacity()) {
-            return;
-        }
         const auto& p = waypoint->cartPos.position;
         const auto& q = waypoint->orientation;
-        recorder.samples_.push_back({{p.x, p.y, p.z}, {q.w, q.x, q.y, q.z}});
+        const Pose pose{{p.x, p.y, p.z}, {q.w, q.x, q.y, q.z}};
+        if (recorder.capturing_ && recorder.samples_.size() < recorder.samples_.capacity()) {
+            recorder.samples_.push_back(pose);
+        }
+        if (recorder.logging_ &&
+            recorder.logged_samples_.size() < recorder.logged_samples_.capacity()) {
+            JointArray joints{};
+            for (std::size_t i = 0; i < joints.size(); ++i) {
+                joints[i] = waypoint->jointpos[i];
+            }
+            const double t_s = std::chrono::duration<double>(now - recorder.log_t0_).count();
+            recorder.logged_samples_.push_back({t_s, pose, joints});
+        }
     }
 
     AuboJointController& ctrl_;
     std::size_t max_samples_;
     std::mutex mutex_;
     std::vector<Pose> samples_;
+    std::vector<PathLogSample> logged_samples_;
+    std::chrono::steady_clock::time_point log_t0_{};
     bool registered_ = false;
     bool capturing_ = false;
+    bool logging_ = false;
 };
+
+std::string sanitizeLogName(std::string_view name) {
+    std::string safe;
+    safe.reserve(name.size());
+    for (char ch : name) {
+        const unsigned char uch = static_cast<unsigned char>(ch);
+        if (std::isalnum(uch) || ch == '_' || ch == '-') {
+            safe.push_back(ch);
+        } else {
+            safe.push_back('_');
+        }
+    }
+    return safe.empty() ? std::string("path") : safe;
+}
+
+std::string currentTimestampTag() {
+    const std::time_t now_t = std::time(nullptr);
+    std::tm tm_now{};
+#ifdef _WIN32
+    localtime_s(&tm_now, &now_t);
+#else
+    localtime_r(&now_t, &tm_now);
+#endif
+    char buf[32];
+    if (std::strftime(buf, sizeof(buf), "%Y%m%d_%H%M%S", &tm_now) == 0) {
+        return "run";
+    }
+    return std::string(buf);
+}
+
+bool writeSingleCsvLog(
+    const std::filesystem::path& file_path,
+    const std::vector<PathLogSample>& samples) {
+    std::ofstream out(file_path, std::ios::out | std::ios::trunc);
+    if (!out.is_open()) {
+        std::cerr << "[PathLog] Failed to open CSV file for writing: " << file_path << '\n';
+        return false;
+    }
+    out << "execution_time_s,setpoint\n";
+    for (const auto& s : samples) {
+        out << std::fixed << std::setprecision(6) << s.time_s << ','
+            << "pos_m=(" << s.pose.pos.x << "; " << s.pose.pos.y << "; " << s.pose.pos.z << ") "
+            << "ori=(" << s.pose.ori.w << "; " << s.pose.ori.x << "; " << s.pose.ori.y << "; "
+            << s.pose.ori.z << ") "
+            << "joints_deg=(" << std::setprecision(4)
+            << aubo_local::radToDeg(s.joints[0]) << "; "
+            << aubo_local::radToDeg(s.joints[1]) << "; "
+            << aubo_local::radToDeg(s.joints[2]) << "; "
+            << aubo_local::radToDeg(s.joints[3]) << "; "
+            << aubo_local::radToDeg(s.joints[4]) << "; "
+            << aubo_local::radToDeg(s.joints[5]) << ")\n";
+    }
+    if (!out.good()) {
+        std::cerr << "[PathLog] Write failed for CSV file: " << file_path << '\n';
+        return false;
+    }
+    return true;
+}
 
 bool reportTracking(const std::vector<Pose>& actual, const std::vector<Pose>& planned, double duration) {
     if (static_cast<double>(actual.size()) < duration * 5.0) {
@@ -149,6 +240,71 @@ bool reportTracking(const std::vector<Pose>& actual, const std::vector<Pose>& pl
 }
 
 }  // namespace
+
+bool writePathLogs(
+    const std::string& log_path,
+    std::string_view run_name,
+    const std::vector<PathLogSample>& sent_samples,
+    const std::vector<PathLogSample>& received_samples,
+    bool feedback_expected) {
+    if (log_path.empty()) {
+        return true;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path raw_path(log_path);
+    const bool ends_with_sep = !log_path.empty() && (log_path.back() == '/' || log_path.back() == '\\');
+    const bool is_dir = ends_with_sep || std::filesystem::is_directory(raw_path, ec);
+
+    std::string base_prefix;
+    if (is_dir) {
+        std::filesystem::create_directories(raw_path, ec);
+        if (ec) {
+            std::cerr << "[PathLog] Failed to create log directory '" << log_path
+                      << "': " << ec.message() << '\n';
+            return false;
+        }
+        const std::string file_stem =
+            sanitizeLogName(run_name) + "_" + currentTimestampTag();
+        base_prefix = (raw_path / file_stem).string();
+    } else {
+        const std::filesystem::path parent = raw_path.parent_path();
+        if (!parent.empty()) {
+            std::filesystem::create_directories(parent, ec);
+            if (ec) {
+                std::cerr << "[PathLog] Failed to create parent directory '" << parent.string()
+                          << "': " << ec.message() << '\n';
+                return false;
+            }
+        }
+        base_prefix = raw_path.string();
+        if (base_prefix.size() >= 4) {
+            std::string tail = base_prefix.substr(base_prefix.size() - 4);
+            for (char& ch : tail) {
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            if (tail == ".csv") {
+                base_prefix.resize(base_prefix.size() - 4);
+            }
+        }
+    }
+
+    const std::filesystem::path sent_file(base_prefix + "_sent.csv");
+    const std::filesystem::path recv_file(base_prefix + "_received.csv");
+
+    const bool ok_sent = writeSingleCsvLog(sent_file, sent_samples);
+    const bool ok_recv = writeSingleCsvLog(recv_file, received_samples);
+    if (ok_sent && ok_recv) {
+        std::cout << "[PathLog] Wrote sent CSV (" << sent_samples.size() << " rows): "
+                  << sent_file.string() << '\n'
+                  << "[PathLog] Wrote received CSV (" << received_samples.size() << " rows): "
+                  << recv_file.string() << '\n';
+        if (!feedback_expected && received_samples.empty()) {
+            std::cout << "[PathLog] Note: dry-run/offline mode has no controller feedback; received CSV contains header only.\n";
+        }
+    }
+    return ok_sent && ok_recv;
+}
 
 bool readVerifiedControllerPosition(AuboJointController& ctrl, const RunOptions& options,
                                     ControllerPosition& position) {
@@ -249,11 +405,31 @@ bool executeTcp2CanMotion(AuboJointController& ctrl, const std::vector<MotionPha
     config.poll_diagnosis = config.poll_diagnosis && !options.simulator_only;
     config.dry_run = true;
 
+    const bool log_enabled = !options.log_path.empty();
+    std::size_t total_phase_points = 0;
+    for (const auto& phase : phases) {
+        total_phase_points += phase.joints.size();
+    }
+    std::vector<aubo_stream::SentWaypointSample> sent_joint_samples;
+    if (log_enabled) {
+        sent_joint_samples.reserve(total_phase_points);
+    }
+
     AuboJointController* active_monitor = nullptr;
+    const std::chrono::steady_clock::time_point* active_log_t0 = nullptr;
+    std::vector<aubo_stream::SentWaypointSample>* active_sent_log = nullptr;
     const auto stream = [&](const MotionPhase& phase) {
         aubo_stream::StreamReport report;
         const bool ok = streamer.streamTrajectory(
-            ctrl, phase.joints, guard, limits, config, report, config.dry_run ? nullptr : active_monitor);
+            ctrl,
+            phase.joints,
+            guard,
+            limits,
+            config,
+            report,
+            config.dry_run ? nullptr : active_monitor,
+            active_sent_log,
+            active_log_t0);
         if (!ok) {
             std::cerr << phase.label << (config.dry_run ? " preflight" : "") << " halted at "
                       << report.points_sent << '/' << phase.joints.size() << ": " << report.halt_reason << '\n';
@@ -270,6 +446,9 @@ bool executeTcp2CanMotion(AuboJointController& ctrl, const std::vector<MotionPha
         return ok;
     };
 
+    if (log_enabled && options.stream.dry_run) {
+        active_sent_log = &sent_joint_samples;
+    }
     std::size_t max_tracking_waypoints = 0;
     const JointArray* previous_endpoint = nullptr;
     for (const auto& phase : phases) {
@@ -296,20 +475,43 @@ bool executeTcp2CanMotion(AuboJointController& ctrl, const std::vector<MotionPha
     }
     std::cout << "Preflight passed for all motion phases\n";
     if (options.stream.dry_run) {
+        if (log_enabled) {
+            std::vector<PathLogSample> sent_log;
+            sent_log.reserve(sent_joint_samples.size());
+            for (const auto& sample : sent_joint_samples) {
+                sent_log.push_back(
+                    {sample.time_s,
+                     aubo_local::forwardKinematics(sample.joints, ctrl.spec().dh),
+                     sample.joints});
+            }
+            if (!writePathLogs(options.log_path, options.log_name, sent_log, {}, false)) {
+                return false;
+            }
+        }
         return true;
     }
 
     std::optional<WaypointRecorder> recorder;
-    if (max_tracking_waypoints != 0) {
+    if (max_tracking_waypoints != 0 || log_enabled) {
         // Waypoint push delays commands when both share an SDK connection.
         if (!telemetry || !connectController(*telemetry, options)) {
-            std::cerr << "Could not open a separate waypoint telemetry connection\n";
-            return false;
-        }
-        recorder.emplace(*telemetry, max_tracking_waypoints + 512);
-        if (!recorder->enable()) {
-            std::cerr << "Could not enable waypoint telemetry\n";
-            return false;
+            if (max_tracking_waypoints != 0) {
+                std::cerr << "Could not open a separate waypoint telemetry connection\n";
+                return false;
+            }
+            std::cerr << "[PathLog] Warning: could not open telemetry connection; received CSV will be empty.\n";
+        } else {
+            const std::size_t rec_cap =
+                std::max(max_tracking_waypoints + 512, total_phase_points + 4096);
+            recorder.emplace(*telemetry, rec_cap);
+            if (!recorder->enable()) {
+                if (max_tracking_waypoints != 0) {
+                    std::cerr << "Could not enable waypoint telemetry\n";
+                    return false;
+                }
+                std::cerr << "[PathLog] Warning: could not enable waypoint telemetry; received CSV will be empty.\n";
+                recorder.reset();
+            }
         }
     }
     if (safety_monitor != nullptr) {
@@ -327,6 +529,36 @@ bool executeTcp2CanMotion(AuboJointController& ctrl, const std::vector<MotionPha
     }
 
     config.dry_run = false;
+    sent_joint_samples.clear();
+    const auto motion_t0 = std::chrono::steady_clock::now();
+    if (log_enabled) {
+        active_sent_log = &sent_joint_samples;
+        active_log_t0 = &motion_t0;
+        if (recorder) {
+            recorder->startLogging(motion_t0, total_phase_points + 4096);
+        }
+    } else {
+        active_sent_log = nullptr;
+        active_log_t0 = nullptr;
+    }
+
+    const auto flush_logs = [&]() {
+        if (!log_enabled) {
+            return true;
+        }
+        std::vector<PathLogSample> sent_log;
+        sent_log.reserve(sent_joint_samples.size());
+        for (const auto& sample : sent_joint_samples) {
+            sent_log.push_back(
+                {sample.time_s,
+                 aubo_local::forwardKinematics(sample.joints, ctrl.spec().dh),
+                 sample.joints});
+        }
+        const std::vector<PathLogSample> recv_log =
+            recorder ? recorder->stopLogging() : std::vector<PathLogSample>{};
+        return writePathLogs(options.log_path, options.log_name, sent_log, recv_log, true);
+    };
+
     bool tracking_ok = true;
     for (const auto& phase : phases) {
         const bool capture = phase.tracking_reference != nullptr;
@@ -337,6 +569,7 @@ bool executeTcp2CanMotion(AuboJointController& ctrl, const std::vector<MotionPha
         const auto actual = capture ? recorder->stopCapture() : std::vector<Pose>{};
         if (!sent || (options.simulator_only &&
                       !verifyControllerPosition(ctrl, phase.label, phase.joints.back(), phase.reported_joint))) {
+            flush_logs();
             if (options.shutdown_on_exit) {
                 ctrl.shutdown();
             }
@@ -347,8 +580,9 @@ bool executeTcp2CanMotion(AuboJointController& ctrl, const std::vector<MotionPha
             tracking_ok = reportTracking(actual, *phase.tracking_reference, duration) && tracking_ok;
         }
     }
+    const bool log_ok = flush_logs();
     const bool shutdown_ok = !options.shutdown_on_exit || ctrl.shutdown();
-    return shutdown_ok && tracking_ok;
+    return log_ok && shutdown_ok && tracking_ok;
 }
 
 int runPlannedMotion(std::string_view name, const aubo_local::RobotSpec& spec,
@@ -403,7 +637,11 @@ int runPlannedMotion(std::string_view name, const aubo_local::RobotSpec& spec,
         if (plan.return_path.size() > 1) {
             phases.push_back({"Return", plan.return_path});
         }
-        if (!executeTcp2CanMotion(ctrl, phases, guard, limits, options, &telemetry, &safety_monitor)) {
+        RunOptions exec_options = options;
+        if (exec_options.log_name.empty()) {
+            exec_options.log_name = std::string(name);
+        }
+        if (!executeTcp2CanMotion(ctrl, phases, guard, limits, exec_options, &telemetry, &safety_monitor)) {
             return 1;
         }
         if (options.stream.dry_run) {

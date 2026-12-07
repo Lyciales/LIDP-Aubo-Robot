@@ -5,8 +5,9 @@ sdk/
 build/
 dist/
 
-# Local simulation files and VirtualBox VM
+# Local simulation files, CSV logs, and VirtualBox VM
 simulation/
+logs/
 
 # Compiled object & dependency files
 *.o

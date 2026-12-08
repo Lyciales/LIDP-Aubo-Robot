@@ -19,6 +19,16 @@
 #include <system_error>
 #include <utility>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace aubo_motion {
 namespace {
 
@@ -662,6 +672,20 @@ int runPlannedMotion(std::string_view name, const aubo_local::RobotSpec& spec,
         ctrl.shutdown();
     }
     return finishControllerProcess(result, !options.ip.empty());
+}
+
+void enableUtf8Console() {
+#ifdef _WIN32
+    // Our strings are UTF-8, but the Windows console defaults to a legacy code page.
+    static const UINT previous_code_page = GetConsoleOutputCP();
+    if (previous_code_page != 0 && SetConsoleOutputCP(CP_UTF8)) {
+        // The code page belongs to the console window, so restore it on exit.
+        std::atexit([] {
+            std::cout.flush();
+            SetConsoleOutputCP(previous_code_page);
+        });
+    }
+#endif
 }
 
 int finishControllerProcess(int result, bool controller_session) {

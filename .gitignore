@@ -13,3 +13,6 @@ logs/
 *.o
 *.d
 *.out
+
+# Local-only LabVIEW guide
+README/HUONG-DAN-LABVIEW.md

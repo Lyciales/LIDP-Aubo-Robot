@@ -63,6 +63,7 @@ bool parsePositiveDouble(std::string_view s, double& out) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+    aubo_motion::enableUtf8Console();
     const std::string_view command = argc > 1 ? argv[1] : "";
     if (command == "options" || command == "--options" || command == "-h" || command == "--help") {
         if (argc != 2) {

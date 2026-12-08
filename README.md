@@ -51,6 +51,7 @@ Thay vì phụ thuộc bộ giải IK / lập kế hoạch Cartesian bên trong 
 ├── README.md
 ├── README/
 │   ├── ARCHITECTURE_AND_WORKFLOW.md        # Sơ đồ khối, workflow, lưu đồ thuật toán IK, quỹ đạo & truyền thông
+│   ├── HUONG-DAN-LABVIEW.md                # Giao thức aubo_server & cách dựng giao diện LabVIEW (Path / Stream)
 │   └── HUONG-DAN-MO-PHONG.md               # Hướng dẫn cấu hình VM, chạy mô phỏng & ma trận module
 ├── src/
 │   ├── aubo_ik.hpp / aubo_ik.cpp           # Bộ giải FK/IK giải tích & kiểm tra pose/orientation (i10 / i10s / i5)
@@ -60,12 +61,13 @@ Thay vì phụ thuộc bộ giải IK / lập kế hoạch Cartesian bên trong 
 │   ├── trajectory_gen.hpp / .cpp           # Sinh quỹ đạo S-curve 7 đoạn, Cartesian 200 Hz & verifyJointTrajectoryIK
 │   ├── tcp2can_streamer.hpp / .cpp         # Streaming 5 ms fail-closed + callback sự kiện + chốt dừng an toàn
 │   ├── main.cpp                            # CLI aubo_demo (offline benchmark, điều khiển live, 5 kịch bản & fault_checks)
+│   ├── server/                             # aubo_server: nhận lệnh TCP từ LabVIEW (path & stream điểm đích)
 │   └── sim_src/
 │       ├── main.cpp                        # CLI aubo_sim cho các kịch bản mô phỏng & fault_checks
 │       └── scenarios.hpp / scenarios.cpp   # Kịch bản spiral, helical_rot, singular, figure8, linear_rpy & fault_checks (dùng chung cho aubo_sim & aubo_demo)
 ├── sdk/                                    # Thư viện SDK cài cục bộ (bị ignore trong .gitignore)
 │   ├── linux/{include,lib/x64}             # AUBO C++ SDK Linux (libauborobotcontroller.so.2.0.16)
-│   └── {include,lib,bin}                   # AUBO Force SDK v1.6.0 Windows x64
+│   └── windows/{include,lib/x64}           # AUBO Force SDK v1.6.0 Windows x64 (Makefile tự tạo)
 ├── build/                                  # Binary & thư viện runtime sau khi build (bị ignore)
 ├── dist/                                   # Gói triển khai độc lập tạo bởi make deploy (bị ignore)
 └── simulation/                             # Script run-sim & máy ảo VirtualBox cục bộ (bị ignore)
@@ -92,20 +94,21 @@ cp -a /tmp/aubo_linux_sdk/aubo-sdk-example/src/dependents/robotSDK/lib/linux_x64
 rm -rf /tmp/aubo_linux_sdk
 ```
 
-* **Windows x64**: Giải nén từ `AUBO SDK Package/SDK packages/For Windows OS/auboi5-force-sdk-for-windows-x64-v1.6.0.zip` vào `sdk/include/`, `sdk/lib/`, `sdk/bin/` (tham khảo các lưu ý xử lý DLL/import library ở cuối tài liệu).
+* **Windows x64**: Không cần làm gì. Lần build đầu tiên, [Makefile](Makefile) tự copy header và DLL từ `AUBO SDK Package/SDK packages/For Windows OS/auboi5-sdk-for-windows-x64/` (bản giải nén của `auboi5-force-sdk-for-windows-x64-v1.6.0.zip`) vào `sdk/windows/` và tự tạo import library. Muốn lấy lại SDK từ đầu thì xóa thư mục `sdk/windows/` rồi build lại.
 
 ### Bước 2 — Các lệnh build trong `Makefile`
 
-[Makefile](Makefile) tự động phát hiện hệ điều hành (`$(OS)`). Trên Linux, trình biên dịch dùng `-std=c++17 -O2 -Wall -Wextra -isystem sdk/linux/include` và liên kết `-Lsdk/linux/lib/x64 -Wl,-rpath,'$ORIGIN' -lauborobotcontroller -lpthread -ldl` (tự tìm `.so` ngay trong cùng thư mục binary, không cần đặt `LD_LIBRARY_PATH`).
+[Makefile](Makefile) tự động phát hiện hệ điều hành (`$(OS)`). Trên Linux, trình biên dịch dùng `-std=c++17 -O2 -Wall -Wextra -isystem sdk/linux/include` và liên kết `-Lsdk/linux/lib/x64 -Wl,-rpath,'$ORIGIN' -lauborobotcontroller -lpthread -ldl` (tự tìm `.so` ngay trong cùng thư mục binary, không cần đặt `LD_LIBRARY_PATH`). Trên Windows dùng cùng cờ biên dịch với `-isystem sdk/windows/include`, liên kết với `sdk/windows/lib/x64` và copy DLL vào cùng thư mục với file `.exe`.
 
 | Target (Linux) | Target (Windows) | Sản phẩm đầu ra | Mô tả |
 | :--- | :--- | :--- | :--- |
 | `make` / `make all` | `mingw32-make` | `build/aubo_demo` (`aubo_demo.exe`) | Biên dịch chương trình chính và copy runtime SDK (`.so.2*` / `.dll`) vào `build/`. |
-| `make sim` | — | `build/aubo_sim` | Biên dịch bộ kịch bản mô phỏng từ [`src/sim_src/`](src/sim_src/) và copy runtime SDK vào `build/`. |
+| `make sim` | `mingw32-make sim` | `build/aubo_sim` (`aubo_sim.exe`) | Biên dịch bộ kịch bản mô phỏng từ [`src/sim_src/`](src/sim_src/) và copy runtime SDK vào `build/`. |
+| `make server` | `mingw32-make server` | `build/aubo_server` (`aubo_server.exe`) | Biên dịch server cho LabVIEW, xem [README/HUONG-DAN-LABVIEW.md](README/HUONG-DAN-LABVIEW.md). |
 | `make run` | `mingw32-make run` | — | Build và chạy kiểm thử offline mặc định (`AUBO-i10`). |
 | `make test` | `mingw32-make test` | — | Build và chạy kiểm thử offline cho cả 3 model (`i10`, `i10s`, `i5`). |
-| `make deploy` | — | `dist/linux-x64/` | Build và đóng gói thư mục triển khai độc lập (`aubo_demo` + `libauborobotcontroller.so.2*`). |
-| `make clean` | `mingw32-make clean` | — | Xóa binary, runtime SDK trong `build/` và thư mục `dist/linux-x64/`. |
+| `make deploy` | `mingw32-make deploy` | `dist/linux-x64/` (`dist/windows-x64/`) | Build và đóng gói thư mục triển khai độc lập (`aubo_demo` + `libauborobotcontroller.so.2*` / `.dll`). |
+| `make clean` | `mingw32-make clean` | — | Xóa binary, runtime SDK trong `build/` và thư mục `dist/` của hệ điều hành đang dùng. |
 
 > Có thể đổi trình biên dịch hoặc cờ tối ưu qua biến `make`, ví dụ: `make CXX=g++-13`.
 
@@ -214,6 +217,8 @@ Xem chi tiết cấu hình mạng host-only, điều kiện `PASS` và xử lý 
 
 ### Chạy trên Windows x64 (MinGW-w64)
 
+Để triển khai sang máy Windows x64 khác, chạy `mingw32-make deploy` rồi copy thư mục `dist/windows-x64/` sang máy đích (không cần cài trình biên dịch).
+
 ```powershell
 # Kiểm thử offline cho biến thể AUBO-i10, AUBO-i10S hoặc AUBO-i5
 mingw32-make run
@@ -246,4 +251,4 @@ mingw32-make run
 4. **Không khóa deadzone J1/J6 & chặn đảo nhánh IK (`src/aubo_ik.cpp`, `src/motion_execution.cpp`, `src/main.cpp`)**: `defaultJointLimits()` bỏ giới hạn cứng `±174.8°` ở `J1` và `J6` (`[-inf, +inf]`) và `adjustAngleToLimits()` chọn bội `2π` gần `q_ref` nhất, giúp robot làm việc liên tục ở các góc rộng như `J1=-253°`, `J6=+230°` và chỉ dừng khi gặp điểm kỳ dị IK / pose ngoài tầm với hoặc khớp `J2..J5` vượt `±174.8°`; ở bài test `±30 mm Z`, `aubo_demo` kiểm tra bước nhảy khớp `<= 30°` và tự động fallback sang `-30 mm Z` nếu `+30 mm Z` vượt tầm với hoặc chạm `floor_z`.
 5. **Thoát sạch phiên kết nối controller trên Linux (`finishControllerProcess`)**: Với mọi phiên kết nối controller trên Linux (`!ip.empty()`), `finishControllerProcess()` flush `stdout`/`stderr` rồi gọi `std::_Exit()` sau khi đã dừng chuyển động (và gọi `ctrl.shutdown()` nếu người dùng truyền `--shutdown`), tránh lỗi `FD_SET(-1)` (`*** bit out of range 0 - FD_SETSIZE ***`) ở luồng nhận nền SDK Linux khi logout.
 6. **Phạm vi theo dõi Git (`.gitignore`)**: Ignore toàn bộ `sdk/`, `build/`, `dist/`, `simulation/`, `*.o`, `*.d`, `*.out`; chỉ track mã nguồn (`src/`), cấu hình build/IDE (`Makefile`, `.vscode/`), và tài liệu (`README.md`, `README/`).
-7. **Xử lý runtime Windows (MinGW-w64)**: `sdk/lib/libserviceinterface.dll.a` được tạo lại để trỏ đúng `libserviceinterface.dll` (thay cho `serviceinterface1.dll`); loại bỏ `MSVCR100.DLL` (x86) và `msvcrt.dll` khỏi `sdk/bin/`; `Makefile` dùng `-static -Wl,-Bdynamic -lserviceinterface -Wl,-Bstatic` để nhúng tĩnh runtime C++/pthread của MinGW; trong callback sự kiện chỉ đọc trường POD (`eventType`, `eventCode`), tránh truyền STL qua ranh giới DLL.
+7. **Xử lý runtime Windows (MinGW-w64)**: `Makefile` tự tạo `sdk/windows/lib/x64/libserviceinterface.dll.a` (bằng `objdump` + `dlltool`) để trỏ đúng `libserviceinterface.dll` (thay cho `serviceinterface1.dll`); không copy `MSVCR100.DLL` (x86) và `msvcrt.dll` (Windows có sẵn); `Makefile` dùng `-static -Wl,-Bdynamic -lserviceinterface -Wl,-Bstatic` để nhúng tĩnh runtime C++/pthread của MinGW; trong callback sự kiện chỉ đọc trường POD (`eventType`, `eventCode`), tránh truyền STL qua ranh giới DLL.

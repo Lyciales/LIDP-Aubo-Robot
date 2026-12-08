@@ -52,6 +52,24 @@ private:
 
 void sleepUntilMonotonic(const std::chrono::steady_clock::time_point& target) {
 #ifdef _WIN32
+    // sleep_until alone can oversleep by a ~15.6 ms system tick; a high-resolution
+    // waitable timer (Windows 10 1803+) keeps the 5 ms loop on schedule.
+    const auto remaining = target - std::chrono::steady_clock::now();
+    if (remaining <= std::chrono::steady_clock::duration::zero()) {
+        return;
+    }
+    constexpr DWORD kHighResolution = 0x00000002;  // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+    const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, kHighResolution, TIMER_ALL_ACCESS);
+    if (timer != nullptr) {
+        LARGE_INTEGER due{};  // negative = relative, in 100 ns units
+        due.QuadPart = -std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() / 100;
+        const bool waited = SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) &&
+                            WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0;
+        CloseHandle(timer);
+        if (waited) {
+            return;
+        }
+    }
     std::this_thread::sleep_until(target);
 #else
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -392,6 +410,43 @@ bool Tcp2CanStreamer::streamTrajectory(
         return true;
     }
 
+    StreamConfig live_cfg = cfg;
+    live_cfg.prebuffer_points = (traj.size() > 1) ? std::min(cfg.prebuffer_points, traj.size() - 1) : 0;
+    size_t next_index = 0;
+    const bool ok = streamLive(
+        ctrl,
+        [&traj, &next_index](aubo_local::JointArray& q) {
+            if (next_index >= traj.size()) {
+                return false;
+            }
+            q = traj[next_index++];
+            return true;
+        },
+        guard, limits, live_cfg, report, monitor_ctrl, sent_log, log_t0);
+    report.total_points = traj.size();
+    return ok;
+}
+
+bool Tcp2CanStreamer::streamLive(
+    AuboJointController& ctrl,
+    const SetpointSource& next_setpoint,
+    const aubo_safety::PcSafetyGuard& guard,
+    const aubo_traj::MotionLimits& limits,
+    const StreamConfig& cfg,
+    StreamReport& report,
+    AuboJointController* monitor_ctrl,
+    std::vector<SentWaypointSample>* sent_log,
+    const std::chrono::steady_clock::time_point* log_t0) {
+    report = StreamReport{};
+    resetHalt();
+
+    const double dt = cfg.dt;
+    if (!std::isfinite(dt) || dt <= 0.0) {
+        report.halted_by_safety = true;
+        report.halt_reason = "Invalid TCP2CAN control timestep";
+        return false;
+    }
+
     if (!ctrl.isConnected()) {
         report.halt_reason = "Controller not connected";
         return false;
@@ -514,9 +569,11 @@ bool Tcp2CanStreamer::streamTrajectory(
     size_t paced_ticks = 0;
 
     const int poll_div = std::max(1, cfg.status_poll_divider);
-    const size_t prefill = (traj.size() > 1) ? std::min(cfg.prebuffer_points, traj.size() - 1) : 0;
+    const size_t prefill = cfg.prebuffer_points;
 
-    for (size_t k = 0; k < traj.size(); ++k) {
+    aubo_local::JointArray q{};
+    aubo_local::JointArray q_prev{};
+    for (size_t k = 0; next_setpoint(q); ++k) {
         if (g_signal_halt != 0) {
             latchHalt("Interrupted by signal (Ctrl+C)", -1);
         }
@@ -528,8 +585,8 @@ bool Tcp2CanStreamer::streamTrajectory(
 
         // Runtime PC safety re-check right before setWaypointToCanbus
         const aubo_safety::SafetyCheckResult step_chk =
-            (k == 0) ? guard.checkJoints(traj[0])
-                     : guard.checkStep(traj[k - 1], traj[k], dt, limits.max_vel);
+            (k == 0) ? guard.checkJoints(q)
+                     : guard.checkStep(q_prev, q, dt, limits.max_vel);
         if (!step_chk.ok) {
             report.halted_by_safety = true;
             report.halt_reason = "Runtime PC safety guard: " + step_chk.reason;
@@ -572,7 +629,7 @@ bool Tcp2CanStreamer::streamTrajectory(
         }
 
         int ret = 0;
-        if (!ctrl.setWaypointToCanbus(traj[k], &ret)) {
+        if (!ctrl.setWaypointToCanbus(q, &ret)) {
             report.halted_by_safety = true;
             report.halt_reason = "setWaypointToCanbus failed: ret=" + std::to_string(ret);
             return false;
@@ -583,9 +640,11 @@ bool Tcp2CanStreamer::streamTrajectory(
                                          std::chrono::steady_clock::now() - *log_t0)
                                          .count()
                                    : (static_cast<double>(k) * dt);
-            sent_log->push_back({t_s, traj[k]});
+            sent_log->push_back({t_s, q});
         }
+        q_prev = q;
         report.points_sent = k + 1;
+        report.total_points = report.points_sent;
 
         if (k < prefill) {
             sleepUntilMonotonic(std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
@@ -593,7 +652,7 @@ bool Tcp2CanStreamer::streamTrajectory(
                 next_tick = std::chrono::steady_clock::now();
                 prev_tick = next_tick;
             }
-        } else if (k + 1 < traj.size()) {
+        } else {
             next_tick += tick_dur;
             const auto before_sleep = std::chrono::steady_clock::now();
             if (before_sleep > next_tick + tick_dur * 2) {
@@ -636,7 +695,7 @@ bool Tcp2CanStreamer::streamTrajectory(
 
     if (paced_ticks > 0) {
         report.avg_tick_ms = sum_tick_ms / static_cast<double>(paced_ticks);
-    } else if (traj.size() > 1) {
+    } else if (report.points_sent > 1) {
         report.avg_tick_ms = dt * 1000.0;
     }
     if (have_buf_sample) {

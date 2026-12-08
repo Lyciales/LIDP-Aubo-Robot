@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -44,6 +45,9 @@ struct SentWaypointSample {
     aubo_local::JointArray joints{};
 };
 
+// Called once per control tick. Writes the next setpoint, or returns false to end the stream.
+using SetpointSource = std::function<bool(aubo_local::JointArray& q_out)>;
+
 class Tcp2CanStreamer {
 public:
     Tcp2CanStreamer() = default;
@@ -61,6 +65,19 @@ public:
     bool streamTrajectory(
         AuboJointController& ctrl,
         const std::vector<aubo_local::JointArray>& traj,
+        const aubo_safety::PcSafetyGuard& guard,
+        const aubo_traj::MotionLimits& limits,
+        const StreamConfig& cfg,
+        StreamReport& report,
+        AuboJointController* monitor_ctrl = nullptr,
+        std::vector<SentWaypointSample>* sent_log = nullptr,
+        const std::chrono::steady_clock::time_point* log_t0 = nullptr);
+
+    // Same safety checks as streamTrajectory, but setpoints are produced while streaming, so
+    // only the per-tick checks apply (there is no whole-path pre-validation or dry_run).
+    bool streamLive(
+        AuboJointController& ctrl,
+        const SetpointSource& next_setpoint,
         const aubo_safety::PcSafetyGuard& guard,
         const aubo_traj::MotionLimits& limits,
         const StreamConfig& cfg,

@@ -81,6 +81,9 @@ int runPlannedMotion(std::string_view name, const aubo_local::RobotSpec& spec,
 
 int finishControllerProcess(int result, bool controller_session);
 
+// Call first in main() so UTF-8 text displays correctly on Windows. No-op elsewhere.
+void enableUtf8Console();
+
 }  // namespace aubo_motion
 
 #endif  // AUBO_MOTION_EXECUTION_HPP

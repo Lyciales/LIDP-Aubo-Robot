@@ -637,6 +637,7 @@ int runLiveController(
 }  // namespace
 
 int main(int argc, char* argv[]) {
+    aubo_motion::enableUtf8Console();
     aubo_local::RobotModel model = aubo_local::RobotModel::AUBO_I10;
     std::string scenario_name;
     std::string ip;

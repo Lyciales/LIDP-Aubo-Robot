@@ -13,12 +13,12 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "README_AUBO.md",
+                "file": "HUONG-DAN-LABVIEW.md",
                 "mode": "preview",
                 "source": false
               },
               "icon": "lucide-file",
-              "title": "README_AUBO"
+              "title": "HUONG-DAN-LABVIEW"
             }
           }
         ]
@@ -83,7 +83,8 @@
       }
     ],
     "direction": "horizontal",
-    "width": 300
+    "width": 300,
+    "collapsed": true
   },
   "right": {
     "id": "7a6a8c6ef58b2850",
@@ -190,7 +191,15 @@
   },
   "active": "afba38444c7fdcd4",
   "lastOpenFiles": [
+    "HUONG-DAN-LABVIEW.md.tmp.22824.87d4766ae509",
+    "HUONG-DAN-LABVIEW.md.tmp.22824.dbf923e50533",
+    "HUONG-DAN-LABVIEW.md.tmp.22824.88576039c6b5",
+    "HUONG-DAN-LABVIEW.md.tmp.22824.7f47c9a59932",
+    "HUONG-DAN-LABVIEW.md.tmp.22824.b5008777b8d9",
+    "HUONG-DAN-LABVIEW.md.tmp.22824.3c86a381947b",
+    "HUONG-DAN-LABVIEW.md.tmp.22824.4111a02ed914",
     "README.md",
+    "HUONG-DAN-LABVIEW.md",
     "README_AUBO.md",
     "README copy.md",
     "ARCHITECTURE_AND_WORKFLOW.md",

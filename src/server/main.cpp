@@ -160,6 +160,7 @@ public:
                 return "OK";
             }
             if (command == "TARGET") return target(words);
+            if (command == "JTARGET") return jointTarget(words);
             if (busy()) return "ERR busy (robot is moving; send STOP first)";
             if (command == "SPEED") return speed(words);
             if (command == "PATH") return path(words);
@@ -341,6 +342,32 @@ private:
         std::lock_guard<std::mutex> lock(mutex_);
         if (state_ != State::Streaming || !tracker_) return "ERR not streaming";
         tracker_->setTarget(pose);
+        return "OK";
+    }
+
+    // Joint angles in degrees, same checks as TARGET but in joint space.
+    std::string jointTarget(const std::vector<std::string>& words) {
+        JointArray target{};
+        for (std::size_t i = 0; i < target.size(); ++i) {
+            double degrees = 0.0;
+            if (words.size() != 7 || !parseNumber(words[1 + i], degrees)) {
+                return "ERR usage: JTARGET j1 j2 j3 j4 j5 j6 (degrees)";
+            }
+            target[i] = aubo_local::degToRad(degrees);
+        }
+        JointArray from{};
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (state_ != State::Streaming || !stop_reason_.empty()) return "ERR not streaming";
+            from = joints_;
+        }
+        std::string reason;
+        if (!aubo_server::LiveTracker::checkJointTarget(from, target, guard_, reason)) {
+            return "ERR " + reason;  // the previous target stays active
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_ != State::Streaming || !tracker_) return "ERR not streaming";
+        tracker_->setJointTarget(target);
         return "OK";
     }
 

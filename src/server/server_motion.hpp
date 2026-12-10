@@ -31,6 +31,7 @@ constexpr double kMaxLinearSpeed = 0.25;                           // m/s
 constexpr double kMaxAngularSpeed = aubo_local::kPi * 45.0 / 180.0;  // rad/s
 constexpr double kMaxTargetJump = 0.20;                            // m, live mode
 constexpr double kMaxTargetTurn = aubo_local::kPi * 45.0 / 180.0;    // rad, live mode
+constexpr double kMaxJointTargetJump = aubo_local::kPi * 30.0 / 180.0;  // rad per joint, live joint mode
 
 struct PathPlan {
     std::vector<aubo_local::JointArray> joints;  // one sample per limits.dt, starts at `start`
@@ -63,7 +64,8 @@ private:
 // Position + quaternion, used internally for filtering.
 using PoseSample = std::array<double, 7>;
 
-// Follows a target pose that may change at any time (jogging, tracking).
+// Follows a target that may change at any time (jogging, tracking): either a pose (Cartesian) or
+// a set of joint angles. Switching between the two keeps the current velocity, so nothing jumps.
 class LiveTracker {
 public:
     LiveTracker(const aubo_local::JointArray& start, const aubo_safety::PcSafetyGuard& guard,
@@ -73,7 +75,18 @@ public:
     static bool checkTarget(const aubo_local::JointArray& from_q, const aubo_local::Pose& target,
                             const aubo_safety::PcSafetyGuard& guard, std::string& reason);
 
-    void setTarget(const aubo_local::Pose& target) { target_ = target; }
+    // Checks the straight move in joint space from (from_q) to target_q (limits, walls, collisions).
+    static bool checkJointTarget(const aubo_local::JointArray& from_q, const aubo_local::JointArray& target_q,
+                                 const aubo_safety::PcSafetyGuard& guard, std::string& reason);
+
+    void setTarget(const aubo_local::Pose& target) {
+        target_ = target;
+        joint_mode_ = false;
+    }
+    void setJointTarget(const aubo_local::JointArray& target_q) {
+        joint_target_ = target_q;
+        joint_mode_ = true;
+    }
     void requestStop() { stopping_ = true; }
     bool next(aubo_local::JointArray& q);  // false once stopped or faulted
     const std::string& fault() const { return fault_; }
@@ -88,6 +101,9 @@ private:
     aubo_local::Vec3 angular_velocity_;
     std::deque<PoseSample> window_;
     aubo_local::JointArray raw_q_;  // IK of raw_, used to keep joint speeds in range
+    aubo_local::JointArray joint_target_{};
+    aubo_local::JointArray raw_q_velocity_{};  // rad/s, of raw_q_
+    bool joint_mode_ = false;
     aubo_local::JointArray q_;
     aubo_local::JointArray q_velocity_{};
     std::size_t settled_ticks_ = 0;

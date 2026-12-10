@@ -337,6 +337,45 @@ bool LiveTracker::checkTarget(const JointArray& from_q, const Pose& target,
     return true;
 }
 
+bool LiveTracker::checkJointTarget(const JointArray& from_q, const JointArray& target_q,
+                                   const aubo_safety::PcSafetyGuard& guard, std::string& reason) {
+    double biggest = 0.0;
+    std::size_t worst = 0;
+    for (std::size_t j = 0; j < from_q.size(); ++j) {
+        if (!std::isfinite(target_q[j])) {
+            reason = "joint target is not a number";
+            return false;
+        }
+        const double change = std::fabs(target_q[j] - from_q[j]);
+        if (change > biggest) {
+            biggest = change;
+            worst = j;
+        }
+    }
+    if (!(biggest <= kMaxJointTargetJump)) {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(1) << "J" << worst + 1 << " target too far from the robot ("
+            << aubo_local::radToDeg(biggest) << " deg; max 30 deg)";
+        reason = oss.str();
+        return false;
+    }
+    const std::size_t steps =
+        std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(biggest / (kPi / 180.0))));
+    for (std::size_t k = 1; k <= steps; ++k) {
+        const double fraction = static_cast<double>(k) / static_cast<double>(steps);
+        JointArray q = from_q;
+        for (std::size_t j = 0; j < q.size(); ++j) {
+            q[j] += (target_q[j] - from_q[j]) * fraction;
+        }
+        const auto check = guard.checkJoints(q);
+        if (!check.ok) {
+            reason = check.reason;
+            return false;
+        }
+    }
+    return true;
+}
+
 bool LiveTracker::next(JointArray& q) {
     if (done_) {
         return false;
@@ -347,6 +386,8 @@ bool LiveTracker::next(JointArray& q) {
         return true;
     }
     const double dt = limits_.dt;
+    const Pose previous_raw = raw_;
+    const JointArray previous_raw_q = raw_q_;
 
     // Velocity- and acceleration-limited approach to the target, braking early enough to not overshoot.
     const auto step_velocity = [&](const Vec3& error, Vec3& velocity, double v_max, double a_max) {
@@ -363,17 +404,39 @@ bool LiveTracker::next(JointArray& q) {
         }
         velocity = add(velocity, change);
     };
-    step_velocity(sub(target_.pos, raw_.pos), velocity_, speed_.linear_m_s, kLinearAcc);
-    step_velocity(rotationBetween(raw_.ori, target_.ori), angular_velocity_, speed_.angular_rad_s, kAngularAcc);
-
     const auto fail = [&](const std::string& why) {
         fault_ = why;
         done_ = true;
         return false;
     };
 
+    if (joint_mode_) {
+        // Each joint approaches its own target; the Cartesian velocity is derived so a switch back to
+        // pose targets continues from the same motion.
+        for (std::size_t j = 0; j < raw_q_.size(); ++j) {
+            const double error = joint_target_[j] - raw_q_[j];
+            const double distance = std::fabs(error);
+            const double v_max = std::min(speed_.angular_rad_s, kJointSpeedMargin * limits_.max_vel[j]);
+            double desired = 0.0;
+            if (!stopping_ && distance > 1e-9) {
+                desired = std::copysign(
+                    std::min({v_max, std::sqrt(kAngularAcc * distance), kApproachGain * distance}), error);
+            }
+            const double change = std::clamp(desired - raw_q_velocity_[j], -kAngularAcc * dt, kAngularAcc * dt);
+            raw_q_velocity_[j] += change;
+            raw_q_[j] += raw_q_velocity_[j] * dt;
+        }
+        raw_ = aubo_local::forwardKinematics(raw_q_, guard_.spec().dh);
+        velocity_ = scale(sub(raw_.pos, previous_raw.pos), 1.0 / dt);
+        angular_velocity_ = scale(rotationBetween(previous_raw.ori, raw_.ori), 1.0 / dt);
+    } else {
+        step_velocity(sub(target_.pos, raw_.pos), velocity_, speed_.linear_m_s, kLinearAcc);
+        step_velocity(rotationBetween(raw_.ori, target_.ori), angular_velocity_, speed_.angular_rad_s,
+                      kAngularAcc);
+    }
+
     // If a joint would move too fast (e.g. near a singularity), take a shorter Cartesian step.
-    for (int attempt = 0;; ++attempt) {
+    for (int attempt = 0; !joint_mode_; ++attempt) {
         Pose moved;
         moved.pos = add(raw_.pos, scale(velocity_, dt));
         moved.ori = rotate(raw_.ori, scale(angular_velocity_, dt));
@@ -396,6 +459,11 @@ bool LiveTracker::next(JointArray& q) {
         }
         velocity_ = scale(velocity_, 0.98 / ratio);
         angular_velocity_ = scale(angular_velocity_, 0.98 / ratio);
+    }
+    if (!joint_mode_) {
+        for (std::size_t j = 0; j < raw_q_.size(); ++j) {
+            raw_q_velocity_[j] = (raw_q_[j] - previous_raw_q[j]) / dt;  // lets a joint target take over smoothly
+        }
     }
 
     // Averaging over a short window limits jerk.
